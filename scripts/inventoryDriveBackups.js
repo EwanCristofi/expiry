@@ -27,10 +27,6 @@ import {
   validateAccessToken,
 } from './runBackupRetention.js'
 
-/** Nom de référence pour le premier inventaire (identité = ID Drive après listing). */
-export const DEFAULT_CURRENT_BACKUP_NAME =
-  'backup_expiry_2026-11-29_19-44.sql.gz'
-
 export const DRY_RUN_BANNER = 'DRY-RUN — AUCUNE MODIFICATION GOOGLE DRIVE'
 
 const REQUIRED_ENV_KEYS = [
@@ -92,7 +88,9 @@ const DEFAULT_LOGGER = {
 
 /**
  * Charge la config inventaire depuis un objet env injecté (jamais un fichier disque).
- * Refuse tout mode autre que dry-run. N'exige pas CURRENT_BACKUP_ID (dérivé du listing).
+ * Refuse tout mode autre que dry-run.
+ * CURRENT_BACKUP_NAME est obligatoire (aucun fallback).
+ * CURRENT_BACKUP_ID est refusé : l'ID doit venir exclusivement du listing Drive.
  *
  * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} env
  * @returns {InventoryConfig}
@@ -146,8 +144,14 @@ export function loadInventoryConfig(env) {
     }
   }
 
-  const currentBackupName =
-    nonEmptyString(env.CURRENT_BACKUP_NAME) ?? DEFAULT_CURRENT_BACKUP_NAME
+  const currentBackupName = nonEmptyString(env.CURRENT_BACKUP_NAME)
+  if (!currentBackupName) {
+    throw new InventoryConfigError(
+      'CURRENT_BACKUP_NAME manquant',
+      'current_name_missing',
+      'CURRENT_BACKUP_NAME',
+    )
+  }
   if (!parseBackupName(currentBackupName)) {
     throw new InventoryConfigError(
       'CURRENT_BACKUP_NAME invalide',

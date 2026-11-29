@@ -1,9 +1,15 @@
-# Workflow TEMPORAIRE — inventaire Google Drive en lecture seule (E-02-B).
+# Workflow TEMPORAIRE — inventaire Google Drive en lecture seule (E-02-B / E-04-B).
 # Déclenchement manuel uniquement. Aucun upload / PATCH / DELETE / corbeille / Neon.
+# CURRENT_BACKUP_NAME fourni explicitement (input requis) — aucun fallback de nom.
 name: Inventory Drive Backups (temp read-only)
 
 on:
   workflow_dispatch:
+    inputs:
+      current_backup_name:
+        description: "Nom exact de la sauvegarde courante (backup_expiry_YYYY-MM-DD_HH-MM.sql.gz)"
+        required: true
+        type: string
 
 jobs:
   inventory:
@@ -20,6 +26,34 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Validate current_backup_name input
+        env:
+          CURRENT_BACKUP_NAME: ${{ inputs.current_backup_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CURRENT_BACKUP_NAME:-}" ]; then
+            echo "CURRENT_BACKUP_NAME manquant"
+            exit 1
+          fi
+          # Une seule ligne, aucun caractère de contrôle
+          case "$CURRENT_BACKUP_NAME" in
+            *$'\n'*|*$'\r'*|*$'\t'*)
+              echo "CURRENT_BACKUP_NAME multiligne ou contrôle interdit"
+              exit 1
+              ;;
+          esac
+          case "$CURRENT_BACKUP_NAME" in
+            *[[:cntrl:]]*)
+              echo "CURRENT_BACKUP_NAME caractère de contrôle interdit"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$CURRENT_BACKUP_NAME" =~ ^backup_expiry_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}\.sql\.gz$ ]]; then
+            echo "CURRENT_BACKUP_NAME format invalide"
+            exit 1
+          fi
+          echo "CURRENT_BACKUP_NAME format accepté"
 
       - name: Verify Google Drive secrets are present (names only)
         env:
@@ -65,6 +99,8 @@ jobs:
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          # Nom validé à l'étape précédente — jamais un ID artificiel
+          CURRENT_BACKUP_NAME: ${{ inputs.current_backup_name }}
           # Forcé littéralement — aucun mode destructif
           RETENTION_DRY_RUN: "true"
         run: npm run backup:inventory:dry-run

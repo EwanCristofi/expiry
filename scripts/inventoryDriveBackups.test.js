@@ -8,7 +8,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  DEFAULT_CURRENT_BACKUP_NAME,
   DRY_RUN_BANNER,
   InventoryConfigError,
   createCountingListFiles,
@@ -21,7 +20,8 @@ import {
 
 const FOLDER = 'folder-inventory-test'
 const AS_OF = Date.UTC(2026, 10, 29, 20, 0, 0)
-const CURRENT_NAME = DEFAULT_CURRENT_BACKUP_NAME
+/** Nom explicite obligatoire — aucun fallback dans le module inventaire. */
+const CURRENT_NAME = 'backup_expiry_2026-11-29_19-44.sql.gz'
 const CURRENT_ID = 'drive-id-current-abc'
 
 function nameAt(y, m, d, hh = 3, mm = 0) {
@@ -44,6 +44,7 @@ function baseEnv(overrides = {}) {
     GDRIVE_REFRESH_TOKEN: 'rtoken-test-not-for-prod',
     GDRIVE_FOLDER_ID: FOLDER,
     RETENTION_DRY_RUN: 'true',
+    CURRENT_BACKUP_NAME: CURRENT_NAME,
     ...overrides,
   }
 }
@@ -85,11 +86,17 @@ function listOk(files, pageCount = 1) {
 }
 
 describe('loadInventoryConfig', () => {
-  it('accepte une config valide et impose dryRun', () => {
+  it('accepte une config valide avec CURRENT_BACKUP_NAME explicite', () => {
     const config = loadInventoryConfig(baseEnv())
     assert.equal(config.dryRun, true)
     assert.equal(config.folderId, FOLDER)
     assert.equal(config.currentBackupName, CURRENT_NAME)
+  })
+
+  it('accepte un autre nom valide fourni explicitement', () => {
+    const other = nameAt(2026, 11, 28, 12, 30)
+    const config = loadInventoryConfig(baseEnv({ CURRENT_BACKUP_NAME: other }))
+    assert.equal(config.currentBackupName, other)
   })
 
   it('signale le nom exact de chaque variable manquante', () => {
@@ -109,6 +116,53 @@ describe('loadInventoryConfig', () => {
           err.message.includes(key),
       )
     }
+  })
+
+  it('refuse CURRENT_BACKUP_NAME absent', () => {
+    const env = baseEnv()
+    delete env.CURRENT_BACKUP_NAME
+    assert.throws(
+      () => loadInventoryConfig(env),
+      (err) =>
+        err instanceof InventoryConfigError &&
+        err.code === 'current_name_missing' &&
+        err.missingEnv === 'CURRENT_BACKUP_NAME',
+    )
+  })
+
+  it('refuse CURRENT_BACKUP_NAME vide ou blanc', () => {
+    for (const bad of ['', '   ']) {
+      assert.throws(
+        () => loadInventoryConfig(baseEnv({ CURRENT_BACKUP_NAME: bad })),
+        (err) =>
+          err instanceof InventoryConfigError &&
+          err.code === 'current_name_missing',
+      )
+    }
+  })
+
+  it('refuse un nom malformé', () => {
+    assert.throws(
+      () =>
+        loadInventoryConfig(
+          baseEnv({ CURRENT_BACKUP_NAME: 'backup_expiry_2026-11-29.sql.gz' }),
+        ),
+      (err) =>
+        err instanceof InventoryConfigError &&
+        err.code === 'current_name_invalid',
+    )
+  })
+
+  it('refuse une date calendaire impossible', () => {
+    assert.throws(
+      () =>
+        loadInventoryConfig(
+          baseEnv({ CURRENT_BACKUP_NAME: nameAt(2025, 2, 29) }),
+        ),
+      (err) =>
+        err instanceof InventoryConfigError &&
+        err.code === 'current_name_invalid',
+    )
   })
 
   it('refuse RETENTION_DRY_RUN ≠ true', () => {
@@ -358,7 +412,7 @@ describe('runDriveInventory', () => {
 })
 
 describe('garantie lecture seule / anti-mutation', () => {
-  it('le source n’importe ni trashDriveFile ni upload', () => {
+  it('le source n’importe ni trashDriveFile ni upload et n’a aucun fallback de nom', () => {
     const here = path.dirname(fileURLToPath(import.meta.url))
     const source = fs.readFileSync(
       path.join(here, 'inventoryDriveBackups.js'),
@@ -372,6 +426,11 @@ describe('garantie lecture seule / anti-mutation', () => {
     assert.doesNotMatch(source, /from\s+['"]dotenv['"]/)
     assert.doesNotMatch(source, /readFileSync\s*\(/)
     assert.doesNotMatch(source, /dotenv\.config/)
+    assert.doesNotMatch(source, /DEFAULT_CURRENT_BACKUP_NAME/)
+    assert.doesNotMatch(
+      source,
+      /CURRENT_BACKUP_NAME\)\s*\?\?\s*|nonEmptyString\(env\.CURRENT_BACKUP_NAME\)\s*\?\?/,
+    )
     assert.match(
       source,
       /import\s*\{[^}]*listAllDriveFiles[^}]*\}\s*from\s*'\.\/googleDriveBackupClient\.js'/,
@@ -530,5 +589,64 @@ describe('printInventoryReport / main', () => {
     if (!result.ok) return
     assert.equal(result.driveModified, false)
     assert.equal(result.current.id, CURRENT_ID)
+  })
+
+  it('main échoue si CURRENT_BACKUP_NAME est absent', async () => {
+    const logger = memoryLogger()
+    let code = -1
+    const env = baseEnv()
+    delete env.CURRENT_BACKUP_NAME
+    await main({
+      env,
+      logger,
+      exit: (c) => {
+        code = c
+      },
+      fetchAccessToken: async () => {
+        throw new Error('ne doit pas être appelé')
+      },
+      listFiles: async () => {
+        throw new Error('ne doit pas être appelé')
+      },
+    })
+    assert.equal(code, 1)
+    assert.match(logger.allText(), /CURRENT_BACKUP_NAME/)
+  })
+})
+
+describe('workflow inventaire — CURRENT_BACKUP_NAME explicite', () => {
+  const yamlPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    '.github',
+    'workflows',
+    'inventory-drive-backups-temp.yml',
+  )
+  const yaml = fs.readFileSync(yamlPath, 'utf8')
+
+  it('exige un input workflow_dispatch current_backup_name', () => {
+    assert.match(yaml, /workflow_dispatch:/)
+    assert.match(yaml, /current_backup_name:/)
+    assert.match(yaml, /required:\s*true/)
+  })
+
+  it('valide le format du nom avant l’inventaire', () => {
+    assert.match(yaml, /Validate current_backup_name input/)
+    assert.match(
+      yaml,
+      /backup_expiry_\[0-9\]\{4\}-\[0-9\]\{2\}-\[0-9\]\{2\}_\[0-9\]\{2\}-\[0-9\]\{2\}\\\.sql\\\.gz/,
+    )
+    const validateIdx = yaml.indexOf('Validate current_backup_name input')
+    const inventoryIdx = yaml.indexOf('Inventory Drive backups (dry-run read-only)')
+    assert.ok(validateIdx > 0 && inventoryIdx > validateIdx)
+  })
+
+  it('transmet CURRENT_BACKUP_NAME et jamais CURRENT_BACKUP_ID', () => {
+    assert.match(
+      yaml,
+      /CURRENT_BACKUP_NAME:\s*\$\{\{\s*inputs\.current_backup_name\s*\}\}/,
+    )
+    assert.doesNotMatch(yaml, /CURRENT_BACKUP_ID\s*:/)
+    assert.match(yaml, /RETENTION_DRY_RUN:\s*"true"/)
   })
 })
