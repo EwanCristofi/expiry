@@ -7,7 +7,12 @@ import {
   renameZone,
   resetAllZonesVerified,
 } from '../../services/productService.js'
-import { parseZonesCsv } from '../../utils/parseZonesCsv.js'
+import { prepareZonesCsvImport } from '../../utils/parseZonesCsv.js'
+import {
+  BULK_ZONES_MAX_COUNT,
+  ZONE_NAME_MAX_LENGTH,
+  ZONES_CSV_MAX_BYTES,
+} from '../../utils/zoneImportLimits.js'
 
 /**
  * @param {{ onZonesChange?: (zones: Array<{ id: number, nom_zone: string, is_verified?: boolean }>) => void }} [props]
@@ -56,6 +61,12 @@ export default function ZonesSettings({ onZonesChange }) {
     event.preventDefault()
     const nom = newName.trim()
     if (!nom || busyId) return
+    if (nom.length > ZONE_NAME_MAX_LENGTH) {
+      setError(
+        `Le nom de zone ne peut pas dépasser ${ZONE_NAME_MAX_LENGTH} caractères`,
+      )
+      return
+    }
 
     setBusyId('add')
     setError('')
@@ -80,7 +91,16 @@ export default function ZonesSettings({ onZonesChange }) {
     event.preventDefault()
     if (!editingId || busyId) return
     const nom = editingName.trim()
-    if (!nom) return
+    if (!nom) {
+      setError('Le nom de zone est obligatoire')
+      return
+    }
+    if (nom.length > ZONE_NAME_MAX_LENGTH) {
+      setError(
+        `Le nom de zone ne peut pas dépasser ${ZONE_NAME_MAX_LENGTH} caractères`,
+      )
+      return
+    }
 
     setBusyId(editingId)
     setError('')
@@ -128,16 +148,12 @@ export default function ZonesSettings({ onZonesChange }) {
     setError('')
     setImportInfo('')
     try {
-      const text = await file.text()
-      const { zones: parsed, errors } = parseZonesCsv(text)
-      if (errors.length) {
-        throw new Error(errors[0])
-      }
-      if (!parsed.length) {
-        throw new Error('Aucune zone valide trouvée dans le fichier CSV.')
+      const prepared = await prepareZonesCsvImport(file)
+      if (!prepared.ok) {
+        throw new Error(prepared.message)
       }
 
-      const result = await bulkCreateZones(parsed)
+      const result = await bulkCreateZones(prepared.zones)
       await refresh()
       const parts = [`${result.inserted} zone(s) importée(s)`]
       if (result.skipped > 0) {
@@ -198,6 +214,7 @@ export default function ZonesSettings({ onZonesChange }) {
           value={newName}
           onChange={(e) => setNewName(e.target.value)}
           placeholder="Nouvelle zone (ex. Frigo)"
+          maxLength={ZONE_NAME_MAX_LENGTH}
           className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/20"
         />
         <button
@@ -232,6 +249,10 @@ export default function ZonesSettings({ onZonesChange }) {
         >
           Télécharger le modèle CSV
         </a>
+        <p className="basis-full text-xs text-slate-500">
+          CSV : max {ZONES_CSV_MAX_BYTES / 1024} Kio, {BULK_ZONES_MAX_COUNT}{' '}
+          zones, {ZONE_NAME_MAX_LENGTH} caractères par nom.
+        </p>
       </div>
 
       {error ? (
@@ -272,6 +293,7 @@ export default function ZonesSettings({ onZonesChange }) {
                     value={editingName}
                     onChange={(e) => setEditingName(e.target.value)}
                     autoFocus
+                    maxLength={ZONE_NAME_MAX_LENGTH}
                     className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/20"
                   />
                   <div className="flex gap-2">

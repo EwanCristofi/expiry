@@ -1,4 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import app from '../server/app.js'
+import {
+  isBodyLimitExceededError,
+  payloadTooLargeResponseParts,
+  readBodyWithLimit,
+} from '../server/bodyLimit.js'
 import {
   classifyHttpError,
   logHttpError,
@@ -13,19 +19,6 @@ import {
 export const config = {
   runtime: 'nodejs',
   maxDuration: 30,
-}
-
-/**
- * @param {import('node:http').IncomingMessage} req
- * @returns {Promise<Buffer>}
- */
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', reject)
-  })
 }
 
 /**
@@ -52,7 +45,8 @@ async function toWebRequest(req) {
   const init = { method, headers }
 
   if (method !== 'GET' && method !== 'HEAD') {
-    const body = await readBody(req)
+    // F-01 : limite avant bufferisation complète (octets réellement reçus).
+    const body = await readBodyWithLimit(req)
     if (body.length > 0) {
       init.body = body
       // Node fetch forbids duplex without this for streams; Buffer is fine as body.
@@ -88,6 +82,19 @@ async function sendWebResponse(res, response) {
 }
 
 /**
+ * @param {import('node:http').ServerResponse} res
+ */
+function sendPayloadTooLarge(res) {
+  if (res.headersSent) return
+  const parts = payloadTooLargeResponseParts()
+  res.statusCode = parts.status
+  for (const [key, value] of Object.entries(parts.headers)) {
+    res.setHeader(key, value)
+  }
+  res.end(parts.body)
+}
+
+/**
  * Handler Vercel Node : IncomingMessage → Web Request → Hono → ServerResponse.
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
@@ -104,8 +111,27 @@ export default async function handler(req, res) {
     const response = await app.fetch(request)
     await sendWebResponse(res, response)
   } catch (err) {
+    if (isBodyLimitExceededError(err)) {
+      sendPayloadTooLarge(res)
+      return
+    }
+    // Hors Hono : nouvel UUID serveur (jamais x-request-id / x-vercel-id client).
     const classified = classifyHttpError(err)
-    logHttpError('api/vercel', err, classified)
+    const method =
+      typeof req?.method === 'string' ? req.method : undefined
+    const rawUrl =
+      typeof req?.url === 'string'
+        ? req.url
+        : req instanceof Request
+          ? new URL(req.url).pathname
+          : undefined
+    const path =
+      typeof rawUrl === 'string' ? rawUrl.split('?', 1)[0] : undefined
+    logHttpError('api/vercel', err, classified, {
+      method,
+      path,
+      requestId: randomUUID(),
+    })
     if (!res.headersSent) {
       res.statusCode = classified.status
       res.setHeader('content-type', 'application/json')

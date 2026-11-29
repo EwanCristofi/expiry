@@ -1,16 +1,25 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import bcrypt from 'bcryptjs'
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
+import { hashPasswordWithBcrypt } from '../server/passwordLimit.js'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
+
+const SCRIPT = 'migrateMultiTenant'
 
 dotenv.config({ path: '.env.local' })
 dotenv.config({ path: '.env' })
 
 const dbUrl = process.env.DATABASE_URL || process.env.VITE_NEON_DATABASE_URL
 if (!dbUrl) {
-  console.error('❌ DATABASE_URL (ou VITE_NEON_DATABASE_URL) manquante')
+  logCliFailure(
+    new CliSafeError('DATABASE_URL (ou VITE_NEON_DATABASE_URL) manquante', {
+      code: 'MISSING_DATABASE_URL',
+      step: 'config',
+    }),
+    { script: SCRIPT },
+  )
   process.exit(1)
 }
 
@@ -70,8 +79,14 @@ async function migrate() {
       await sql.query(stmt)
       console.log(`✓ [${i + 1}/${statements.length}]`)
     } catch (err) {
-      console.error(`❌ Échec instruction ${i + 1}:`, stmt.slice(0, 200))
-      throw err
+      throw new CliSafeError(
+        `Échec instruction ${i + 1}/${statements.length}`,
+        {
+          code: 'SQL_INSTRUCTION_FAILED',
+          step: `instruction-${i + 1}`,
+          cause: err,
+        },
+      )
     }
   }
 
@@ -84,7 +99,7 @@ async function migrate() {
     throw new Error('Pharmacie DEMO introuvable après migration')
   }
 
-  const passwordHash = await bcrypt.hash(seedPassword, 12)
+  const passwordHash = await hashPasswordWithBcrypt(seedPassword, 12)
   await sql`
     INSERT INTO users (email, password_hash, pharmacy_id, nom, role)
     VALUES (${seedEmail}, ${passwordHash}, ${pharmacyId}, ${seedNom}, 'admin')
@@ -110,6 +125,6 @@ async function migrate() {
 }
 
 migrate().catch((err) => {
-  console.error('❌ Migration échouée:', err)
+  logCliFailure(err, { script: SCRIPT, step: 'migrate' })
   process.exit(1)
 })

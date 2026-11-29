@@ -16,13 +16,22 @@ import {
   looksLikeMojibake,
   withUtf8ClientEncoding,
 } from '../server/encoding.js'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
+
+const SCRIPT = 'fixMojibake'
 
 dotenv.config({ path: '.env.local' })
 dotenv.config({ path: '.env' })
 
 const dbUrl = process.env.VITE_NEON_DATABASE_URL || process.env.DATABASE_URL
 if (!dbUrl) {
-  console.error('❌ DATABASE_URL non trouvée dans .env.local')
+  logCliFailure(
+    new CliSafeError('DATABASE_URL non trouvée dans .env.local', {
+      code: 'MISSING_DATABASE_URL',
+      step: 'config',
+    }),
+    { script: SCRIPT },
+  )
   process.exit(1)
 }
 
@@ -123,6 +132,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('❌ Correction échouée:', err)
+  logCliFailure(err, { script: SCRIPT, step: 'fix' })
   process.exit(1)
 })

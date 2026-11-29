@@ -214,7 +214,7 @@ describe('authenticateUser — is_active / SUSPENDED', () => {
     const authBody = src.slice(authStart, nextExport)
     assert.match(loginSelect, /u\.is_active/)
     assert.match(loginSelect, /p\.status AS pharmacy_status/)
-    const bcryptIdx = authBody.indexOf('bcrypt.compare')
+    const bcryptIdx = authBody.indexOf('comparePasswordWithBcrypt')
     const inactiveIdx = authBody.indexOf("parseDbIsActive(user.is_active)")
     const suspendedIdx = authBody.indexOf("SUSPENDED")
     assert.ok(bcryptIdx > 0)

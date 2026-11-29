@@ -225,6 +225,7 @@ function createLockingTeamSql(users) {
       const target = users.get(targetId)
       if (target && target.pharmacy_id === pharmacyId) {
         users.delete(targetId)
+        return [{ id: targetId }]
       }
       return []
     }

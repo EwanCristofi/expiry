@@ -406,7 +406,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
     const beforePlatform = users.get(USER_PLATFORM).session_version
     const beforeB = users.get(USER_B1).session_version
 
-    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     assert.equal(result.status, 'SUSPENDED')
     assert.equal(pharmacies.get(PHARMACY_A).status, 'SUSPENDED')
     assert.equal(users.get(USER_A1).session_version, beforeA1 + 1)
@@ -418,7 +418,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
   it('TRIAL → SUSPENDED : même résultat', async () => {
     pharmacies.get(PHARMACY_A).status = 'TRIAL'
     const before = users.get(USER_A1).session_version
-    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     assert.equal(result.status, 'SUSPENDED')
     assert.equal(users.get(USER_A1).session_version, before + 1)
   })
@@ -430,7 +430,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
       a2: users.get(USER_A2).session_version,
       platform: users.get(USER_PLATFORM).session_version,
     }
-    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     assert.equal(result.status, 'SUSPENDED')
     assert.equal(users.get(USER_A1).session_version, versions.a1)
     assert.equal(users.get(USER_A2).session_version, versions.a2)
@@ -440,7 +440,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
   it('SUSPENDED → ACTIVE : statut modifié, aucun incrément', async () => {
     pharmacies.get(PHARMACY_A).status = 'SUSPENDED'
     const before = users.get(USER_A1).session_version
-    const result = await updatePharmacyStatus(PHARMACY_A, 'ACTIVE')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'ACTIVE', USER_PLATFORM)
     assert.equal(result.status, 'ACTIVE')
     assert.equal(pharmacies.get(PHARMACY_A).status, 'ACTIVE')
     assert.equal(users.get(USER_A1).session_version, before)
@@ -448,7 +448,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
 
   it('ACTIVE → ACTIVE : comportement historique (statut inchangé, pas de bump)', async () => {
     const before = users.get(USER_A1).session_version
-    const result = await updatePharmacyStatus(PHARMACY_A, 'ACTIVE')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'ACTIVE', USER_PLATFORM)
     assert.equal(result.status, 'ACTIVE')
     assert.equal(users.get(USER_A1).session_version, before)
   })
@@ -456,7 +456,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
   it('TRIAL → ACTIVE : pas de bump (comportement historique)', async () => {
     pharmacies.get(PHARMACY_A).status = 'TRIAL'
     const before = users.get(USER_A1).session_version
-    const result = await updatePharmacyStatus(PHARMACY_A, 'ACTIVE')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'ACTIVE', USER_PLATFORM)
     assert.equal(result.status, 'ACTIVE')
     assert.equal(normalizePharmacyStatus(pharmacies.get(PHARMACY_A).status), 'ACTIVE')
     assert.equal(users.get(USER_A1).session_version, before)
@@ -464,7 +464,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
 
   it('users d’une autre pharmacie : versions inchangées', async () => {
     const beforeB = users.get(USER_B1).session_version
-    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     assert.equal(users.get(USER_B1).session_version, beforeB)
     assert.equal(pharmacies.get(PHARMACY_B).status, 'ACTIVE')
   })
@@ -472,7 +472,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
   it('pharmacie introuvable → Error 404-compatible', async () => {
     await assert.rejects(
       () =>
-        updatePharmacyStatus('99999999-9999-4999-8999-999999999999', 'SUSPENDED'),
+        updatePharmacyStatus('99999999-9999-4999-8999-999999999999', 'SUSPENDED', USER_PLATFORM),
       (err) => {
         assert.match(String(err.message), /introuvable/i)
         return true
@@ -482,7 +482,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
 
   it('statut TRIAL rejeté (inchangé)', async () => {
     await assert.rejects(
-      () => updatePharmacyStatus(PHARMACY_A, /** @type {any} */ ('TRIAL')),
+      () => updatePharmacyStatus(PHARMACY_A, /** @type {any} */ ('TRIAL'), USER_PLATFORM),
       /Statut invalide/,
     )
     assert.equal(pharmacies.get(PHARMACY_A).status, 'ACTIVE')
@@ -491,8 +491,8 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
   it('deux suspensions concurrentes : une seule vague de bumps', async () => {
     const before = users.get(USER_A1).session_version
     const [r1, r2] = await Promise.all([
-      updatePharmacyStatus(PHARMACY_A, 'SUSPENDED'),
-      updatePharmacyStatus(PHARMACY_A, 'SUSPENDED'),
+      updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM),
+      updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM),
     ])
     assert.equal(r1.status, 'SUSPENDED')
     assert.equal(r2.status, 'SUSPENDED')
@@ -504,7 +504,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
     const mockSql = createLockingAdminSql(pharmacies, users, { failTimes: 1 })
     setAdminSqlFactoryForTests(() => mockSql)
     const before = users.get(USER_A1).session_version
-    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    const result = await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     assert.equal(result.status, 'SUSPENDED')
     assert.equal(users.get(USER_A1).session_version, before + 1)
   })
@@ -513,7 +513,7 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
     const mockSql = createLockingAdminSql(pharmacies, users, { failTimes: 10 })
     setAdminSqlFactoryForTests(() => mockSql)
     await assert.rejects(
-      () => updatePharmacyStatus(PHARMACY_A, 'SUSPENDED'),
+      () => updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM),
       (err) => {
         assert.equal(err.status, 500)
         assert.equal(err.expose, false)
@@ -543,7 +543,7 @@ describe('suspension → JWT / login / admin', () => {
     })
     assert.ok(await resolveAuthSession(oldToken))
 
-    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     assert.equal(await resolveAuthSession(oldToken), null)
 
     const fresh = await signToken({
@@ -558,7 +558,7 @@ describe('suspension → JWT / login / admin', () => {
   })
 
   it('connexion refusée aux utilisateurs ordinaires pendant la suspension', async () => {
-    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     setLoginUserFinderForTests(async (email) => {
       const user = [...users.values()].find((u) => u.email === email)
       if (!user) return null
@@ -577,7 +577,7 @@ describe('suspension → JWT / login / admin', () => {
 
   it('connexion autorisée à l’administrateur plateforme (pharmacie suspendue)', async () => {
     process.env.ADMIN_EMAIL = 'platform@db.local'
-    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
     setLoginUserFinderForTests(async (email) => {
       const user = [...users.values()].find((u) => u.email === email)
       if (!user) return null
@@ -603,7 +603,7 @@ describe('suspension → JWT / login / admin', () => {
       session_version: platform.session_version,
     })
 
-    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED')
+    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
 
     setAuthUserFinderForTests(async (id) => {
       const row = users.get(id)
@@ -633,9 +633,11 @@ describe('suspension → JWT / login / admin', () => {
       requirePlatformAdmin,
       async (c) => {
         const body = await c.req.json()
+        const auth = c.get('auth')
         const pharmacy = await updatePharmacyStatus(
           c.req.param('id'),
           body?.status,
+          auth.userId,
         )
         return c.json({ pharmacy })
       },

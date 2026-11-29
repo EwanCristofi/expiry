@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto'
-import bcrypt from 'bcryptjs'
 import { SignJWT, jwtVerify } from 'jose'
 import { createSql } from './db.js'
 import {
@@ -7,12 +6,24 @@ import {
   internalHttpError,
   logServerError,
 } from './httpError.js'
-import { normalizeEmail } from './normalizeEmail.js'
+import {
+  isValidEmailFormat,
+  normalizeEmail,
+} from './normalizeEmail.js'
+import {
+  assertPasswordUtf8ByteLimit,
+  comparePasswordWithBcrypt,
+  hashPasswordWithBcrypt,
+} from './passwordLimit.js'
 import { isPlatformAdmin } from './platformAdmin.js'
 import { generateResetTokenPair, hashResetToken } from './resetToken.js'
 import { parseValidSiret } from './siret.js'
 
-export { normalizeEmail } from './normalizeEmail.js'
+export {
+  EMAIL_MAX_LENGTH,
+  isValidEmailFormat,
+  normalizeEmail,
+} from './normalizeEmail.js'
 
 export { hashResetToken, generateResetTokenPair } from './resetToken.js'
 export { HttpError, internalHttpError, publicHttpError } from './httpError.js'
@@ -424,7 +435,8 @@ export async function authenticateUser(email, password) {
     throw publicAuthError('Identifiants invalides')
   }
 
-  const ok = await bcrypt.compare(String(password), user.password_hash)
+  // F-03 : compare protégé (type / >72 octets UTF-8 → false, message générique).
+  const ok = await comparePasswordWithBcrypt(password, user.password_hash)
   if (!ok) {
     throw publicAuthError('Identifiants invalides')
   }
@@ -473,18 +485,19 @@ export async function authenticateUser(email, password) {
 export async function registerPharmacy(input) {
   const nom = String(input?.nom ?? '').trim()
   const normalized = normalizeEmail(input?.email)
-  const password = String(input?.password ?? '')
+  const rawPassword = input?.password
   const siret = parseValidSiret(input?.siret)
 
   if (!siret) {
     throw publicAuthError('SIRET invalide (14 chiffres, contrôle Luhn)', 400)
   }
-  if (!nom || !normalized || !password) {
+  if (!nom || !normalized || rawPassword == null || rawPassword === '') {
     throw publicAuthError(
       'Nom de pharmacie, email et mot de passe obligatoires',
       400,
     )
   }
+  const password = assertPasswordUtf8ByteLimit(rawPassword)
   if (password.length < 8) {
     throw publicAuthError('Le mot de passe doit contenir au moins 8 caractères', 400)
   }
@@ -509,7 +522,7 @@ export async function registerPharmacy(input) {
       throw publicAuthError('Ce SIRET est déjà associé à un espace pharmacie', 409)
     }
 
-    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS)
+    const passwordHash = await hashPasswordWithBcrypt(password, BCRYPT_ROUNDS)
     const codeClient = generateCodeClient(nom)
 
     // CTE atomique : pharmacie + admin (évite une pharmacie orpheline).
@@ -637,8 +650,11 @@ export function readBearerToken(authHeader) {
 }
 
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000
-const NEUTRAL_FORGOT_MESSAGE =
+/** Message public unique (anti-énumération) — toujours le même statut/JSON côté client. */
+export const NEUTRAL_FORGOT_PASSWORD_MESSAGE =
   'Si un compte est associé à cette adresse, un lien de réinitialisation vient d’être envoyé.'
+/** Alias interne — préférer {@link NEUTRAL_FORGOT_PASSWORD_MESSAGE}. */
+const NEUTRAL_FORGOT_MESSAGE = NEUTRAL_FORGOT_PASSWORD_MESSAGE
 const DEV_FALLBACK_APP_URL = 'http://localhost:5173'
 
 /**
@@ -740,8 +756,14 @@ export function buildPasswordResetPath(token) {
  * @typedef {{
  *   findUserByEmail: (email: string) => Promise<{ id: string, email: string } | null>,
  *   saveResetTokenHash: (userId: string, tokenHash: string, expiresAt: string) => Promise<void>,
+ *   clearResetTokenHashIfMatch: (userId: string, tokenHash: string) => Promise<boolean>,
  *   findUserByResetTokenHash: (tokenHash: string) => Promise<{ id: string, reset_token_expires: unknown } | null>,
- *   consumeResetToken: (userId: string, passwordHash: string) => Promise<void>,
+ *   consumeResetToken: (
+ *     userId: string,
+ *     passwordHash: string,
+ *     tokenHash: string,
+ *     nowMs: number,
+ *   ) => Promise<boolean>,
  * }} PasswordResetStore
  */
 
@@ -772,6 +794,23 @@ function createNeonPasswordResetStore() {
         WHERE id = ${userId}::uuid
       `
     },
+    /**
+     * Invalide le jeton seulement s’il correspond encore à `tokenHash`
+     * (ne touche pas un jeton plus récent ni `session_version`).
+     */
+    async clearResetTokenHashIfMatch(userId, tokenHash) {
+      const sql = createSql()
+      const rows = await sql`
+        UPDATE users
+        SET
+          reset_token = NULL,
+          reset_token_expires = NULL
+        WHERE id = ${userId}::uuid
+          AND reset_token = ${tokenHash}
+        RETURNING id
+      `
+      return Array.isArray(rows) && rows.length > 0
+    },
     async findUserByResetTokenHash(tokenHash) {
       const sql = createSql()
       const rows = await sql`
@@ -787,19 +826,118 @@ function createNeonPasswordResetStore() {
           }
         : null
     },
-    async consumeResetToken(userId, passwordHash) {
+    /**
+     * Consommation atomique : hash + expiration dans le WHERE, RETURNING.
+     * Une seule requête concurrente peut réussir pour un même jeton.
+     * @returns {Promise<boolean>} true si une ligne a été mise à jour
+     */
+    async consumeResetToken(userId, passwordHash, tokenHash, nowMs) {
       const sql = createSql()
-      await sql`
-        UPDATE users
-        SET
-          password_hash = ${passwordHash},
-          reset_token = NULL,
-          reset_token_expires = NULL,
-          session_version = session_version + 1
-        WHERE id = ${userId}::uuid
+      const nowIso = new Date(nowMs).toISOString()
+      // Consommation + audit `password_reset_completed` atomiques (même statement).
+      const rows = await sql`
+        WITH consumed AS (
+          UPDATE users
+          SET
+            password_hash = ${passwordHash},
+            reset_token = NULL,
+            reset_token_expires = NULL,
+            session_version = session_version + 1
+          WHERE id = ${userId}::uuid
+            AND reset_token = ${tokenHash}
+            AND reset_token_expires IS NOT NULL
+            AND reset_token_expires > ${nowIso}::timestamptz
+          RETURNING id, pharmacy_id
+        ),
+        audit AS (
+          INSERT INTO security_audit_logs (
+            pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+          )
+          SELECT
+            consumed.pharmacy_id,
+            consumed.id,
+            'password_reset_completed',
+            consumed.id,
+            'success',
+            '{}'::jsonb
+          FROM consumed
+          RETURNING id
+        )
+        SELECT id FROM consumed
       `
+      return Array.isArray(rows) && rows.length > 0
     },
   }
+}
+
+/**
+ * Surcharges forgot-password (tests uniquement).
+ * @type {null | {
+ *   store?: PasswordResetStore,
+ *   sendEmail?: (payload: { to: string, from: string, resetUrl: string }) => Promise<void>,
+ *   generateTokenPair?: () => { token: string, tokenHash: string },
+ * }}
+ */
+let passwordResetOverridesForTests = null
+
+/**
+ * Injection forgot-password (tests). `null` restaure le comportement réel.
+ * @param {null | {
+ *   store?: PasswordResetStore,
+ *   sendEmail?: (payload: { to: string, from: string, resetUrl: string }) => Promise<void>,
+ *   generateTokenPair?: () => { token: string, tokenHash: string },
+ * }} overrides
+ */
+export function setPasswordResetOverridesForTests(overrides) {
+  passwordResetOverridesForTests = overrides
+}
+
+/**
+ * Échappement HTML (texte et attributs entre guillemets doubles).
+ * Ne remplace pas un encodage URL : à appliquer sur une URL déjà construite.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/**
+ * Corps HTML de l’e-mail de réinitialisation (Resend).
+ * `resetUrl` est échappé pour href et texte.
+ *
+ * @param {string} resetUrl
+ * @returns {string}
+ */
+export function buildPasswordResetEmailHtml(resetUrl) {
+  const safeUrl = escapeHtml(resetUrl)
+  return `
+      <div style="font-family: system-ui, -apple-system, Segoe UI, sans-serif; max-width: 480px; margin: 0 auto; color: #0f172a;">
+        <h1 style="font-size: 20px; font-weight: 600; color: #134e4a; margin: 0 0 16px;">Expiry</h1>
+        <p style="font-size: 15px; line-height: 1.5; margin: 0 0 12px;">
+          Vous avez demandé la réinitialisation de votre mot de passe.
+        </p>
+        <p style="font-size: 15px; line-height: 1.5; margin: 0 0 24px;">
+          Ce lien est valable une heure. Si vous n’êtes pas à l’origine de cette demande, ignorez cet e-mail.
+        </p>
+        <p style="margin: 0 0 24px;">
+          <a href="${safeUrl}"
+             style="display: inline-block; background: #0f766e; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 20px; border-radius: 8px;">
+            Réinitialiser mon mot de passe
+          </a>
+        </p>
+        <p style="font-size: 12px; line-height: 1.5; color: #64748b; margin: 0;">
+          Si le bouton ne fonctionne pas, copiez ce lien dans votre navigateur :<br />
+          <a href="${safeUrl}" style="color: #0f766e; word-break: break-all;">${safeUrl}</a>
+        </p>
+      </div>
+    `
 }
 
 /**
@@ -816,7 +954,9 @@ async function sendPasswordResetEmail(payload) {
       name: 'ConfigError',
       code: 'RESEND_API_KEY',
     })
-    throw new AuthError('Envoi d’e-mail indisponible', 500)
+    throw new AuthError('Envoi d’e-mail indisponible', 500, {
+      code: 'RESEND_API_KEY',
+    })
   }
 
   const { Resend } = await import('resend')
@@ -825,27 +965,7 @@ async function sendPasswordResetEmail(payload) {
     from: payload.from,
     to: payload.to,
     subject: 'Réinitialisation de votre mot de passe Expiry',
-    html: `
-      <div style="font-family: system-ui, -apple-system, Segoe UI, sans-serif; max-width: 480px; margin: 0 auto; color: #0f172a;">
-        <h1 style="font-size: 20px; font-weight: 600; color: #134e4a; margin: 0 0 16px;">Expiry</h1>
-        <p style="font-size: 15px; line-height: 1.5; margin: 0 0 12px;">
-          Vous avez demandé la réinitialisation de votre mot de passe.
-        </p>
-        <p style="font-size: 15px; line-height: 1.5; margin: 0 0 24px;">
-          Ce lien est valable une heure. Si vous n’êtes pas à l’origine de cette demande, ignorez cet e-mail.
-        </p>
-        <p style="margin: 0 0 24px;">
-          <a href="${payload.resetUrl}"
-             style="display: inline-block; background: #0f766e; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 20px; border-radius: 8px;">
-            Réinitialiser mon mot de passe
-          </a>
-        </p>
-        <p style="font-size: 12px; line-height: 1.5; color: #64748b; margin: 0;">
-          Si le bouton ne fonctionne pas, copiez ce lien dans votre navigateur :<br />
-          <a href="${payload.resetUrl}" style="color: #0f766e; word-break: break-all;">${payload.resetUrl}</a>
-        </p>
-      </div>
-    `,
+    html: buildPasswordResetEmailHtml(payload.resetUrl),
   })
 
   if (error) {
@@ -853,33 +973,76 @@ async function sendPasswordResetEmail(payload) {
       name: error?.name,
       code: typeof error?.statusCode === 'number' ? String(error.statusCode) : error?.name,
     })
-    throw new AuthError('Envoi d’e-mail impossible', 500)
+    throw new AuthError('Envoi d’e-mail impossible', 500, {
+      code: 'RESEND_SEND',
+    })
   }
 }
 
 /**
+ * Journalise un échec d’envoi sans PII / secrets / token.
+ * @param {unknown} err
+ */
+function logPasswordResetSendFailure(err) {
+  const e =
+    err && typeof err === 'object'
+      ? /** @type {{ name?: string, code?: unknown, status?: unknown }} */ (err)
+      : null
+  logServerError('auth/requestPasswordReset/send', {
+    name: e?.name || 'Error',
+    code:
+      e?.code != null
+        ? String(e.code)
+        : typeof e?.status === 'number'
+          ? String(e.status)
+          : 'RESEND_SEND_FAILED',
+  })
+}
+
+/**
  * Crée un jeton de reset et envoie l’e-mail via Resend.
- * Réponse toujours neutre (anti-énumération).
+ * Réponse publique toujours neutre (anti-énumération) pour les chemins
+ * compte absent / envoi OK / échec fournisseur — sauf erreurs DB/config URL.
  * Le jeton clair n’est jamais persisté : seule l’empreinte SHA-256 est stockée.
+ * `session_version` n’est pas modifié ici (uniquement à la consommation du jeton).
+ *
+ * F08-03 : sur compte absent, on exécute la même génération locale de jeton
+ * (randomBytes + SHA-256) que sur le chemin existant pour égaliser le coût
+ * crypto. La latence réseau Resend reste non masquée — élimination totale
+ * irréaliste sans délai artificiel ou appel factice au fournisseur.
  *
  * @param {string} email
  * @param {{
  *   store?: PasswordResetStore,
  *   sendEmail?: (payload: { to: string, from: string, resetUrl: string }) => Promise<void>,
+ *   generateTokenPair?: () => { token: string, tokenHash: string },
  *   now?: () => number,
  * }} [options]
  */
 export async function requestPasswordReset(email, options = {}) {
+  // F08-05 — type + format avant lookup (réponse 400 ; pas d’énumération).
+  if (email != null && typeof email !== 'string') {
+    throw publicAuthError('Adresse e-mail invalide', 400)
+  }
   const normalized = normalizeEmail(email)
 
   if (!normalized) {
     throw publicAuthError('Email obligatoire', 400)
   }
+  if (!isValidEmailFormat(normalized)) {
+    throw publicAuthError('Adresse e-mail invalide', 400)
+  }
 
   // Fail-closed avant toute écriture DB si l’URL de lien est indisponible.
   const appUrl = resolveAppUrl()
-  const store = options.store ?? createNeonPasswordResetStore()
-  const sendEmail = options.sendEmail ?? sendPasswordResetEmail
+  const testOv = passwordResetOverridesForTests
+  const store = options.store ?? testOv?.store ?? createNeonPasswordResetStore()
+  const sendEmail =
+    options.sendEmail ?? testOv?.sendEmail ?? sendPasswordResetEmail
+  const generatePair =
+    options.generateTokenPair ??
+    testOv?.generateTokenPair ??
+    generateResetTokenPair
   const nowMs = options.now?.() ?? Date.now()
 
   let user
@@ -892,10 +1055,12 @@ export async function requestPasswordReset(email, options = {}) {
   }
 
   if (!user) {
+    // F08-03 — égalisation coût crypto local (pas de sleep, pas d’appel Resend).
+    generatePair()
     return { message: NEUTRAL_FORGOT_MESSAGE }
   }
 
-  const { token, tokenHash } = generateResetTokenPair()
+  const { token, tokenHash } = generatePair()
   const expiresAt = new Date(nowMs + RESET_TOKEN_TTL_MS).toISOString()
 
   try {
@@ -911,18 +1076,55 @@ export async function requestPasswordReset(email, options = {}) {
     process.env.EMAIL_FROM || 'Expiry <ne-pas-repondre@expiry.fr>'
   const resetUrl = `${appUrl}${buildPasswordResetPath(token)}`
 
-  await sendEmail({
-    to: String(user.email),
-    from,
-    resetUrl,
-  })
+  try {
+    await sendEmail({
+      to: String(user.email),
+      from,
+      resetUrl,
+    })
+  } catch (err) {
+    // F08-01 : l’échec d’envoi ne doit plus remonter en 500 au client.
+    // sendPasswordResetEmail a déjà journalisé RESEND_API_KEY / RESEND_SEND.
+    const sendCode =
+      err && typeof err === 'object' && 'code' in err
+        ? String(/** @type {{ code?: unknown }} */ (err).code || '')
+        : ''
+    if (sendCode !== 'RESEND_API_KEY' && sendCode !== 'RESEND_SEND') {
+      logPasswordResetSendFailure(err)
+    }
+
+    // F08-02 : invalider uniquement le hash qu’on vient de créer.
+    try {
+      const cleared = await store.clearResetTokenHashIfMatch(
+        String(user.id),
+        tokenHash,
+      )
+      if (!cleared) {
+        logServerError('auth/requestPasswordReset/clear', {
+          name: 'ResetTokenClearMiss',
+          code: 'RESET_TOKEN_CLEAR_MISS',
+        })
+      }
+    } catch (clearErr) {
+      logServerError('auth/requestPasswordReset/clear', {
+        name:
+          clearErr && typeof clearErr === 'object' && 'name' in clearErr
+            ? String(/** @type {{ name?: unknown }} */ (clearErr).name || 'Error')
+            : 'Error',
+        code: 'RESET_TOKEN_CLEAR_FAILED',
+      })
+    }
+
+    return { message: NEUTRAL_FORGOT_MESSAGE }
+  }
 
   return { message: NEUTRAL_FORGOT_MESSAGE }
 }
 
 /**
  * Valide le jeton et met à jour le mot de passe (bcrypt, mêmes rounds que l’inscription).
- * Lookup uniquement via SHA-256(token) ; invalidation après succès.
+ * Lookup via SHA-256(token) ; consommation atomique (hash + expiration + invalidation
+ * + session_version) dans `consumeResetToken` — pas de fenêtre SELECT puis UPDATE.
  *
  * @param {string} token
  * @param {string} password
@@ -933,11 +1135,12 @@ export async function requestPasswordReset(email, options = {}) {
  */
 export async function resetPasswordWithToken(token, password, options = {}) {
   const rawToken = String(token ?? '').trim()
-  const nextPassword = String(password ?? '')
+  const rawPassword = password
 
-  if (!rawToken || !nextPassword) {
+  if (!rawToken || rawPassword == null || rawPassword === '') {
     throw publicAuthError('Jeton et mot de passe obligatoires', 400)
   }
+  const nextPassword = assertPasswordUtf8ByteLimit(rawPassword)
   if (nextPassword.length < 8) {
     throw publicAuthError(
       'Le mot de passe doit contenir au moins 8 caractères',
@@ -968,14 +1171,28 @@ export async function resetPasswordWithToken(token, password, options = {}) {
     )
   }
 
-  const passwordHash = await bcrypt.hash(nextPassword, BCRYPT_ROUNDS)
+  const passwordHash = await hashPasswordWithBcrypt(nextPassword, BCRYPT_ROUNDS)
 
+  let consumed
   try {
-    await store.consumeResetToken(String(user.id), passwordHash)
+    // F08-06 : vérifie hash + expiration et consomme en une seule opération.
+    consumed = await store.consumeResetToken(
+      String(user.id),
+      passwordHash,
+      tokenHash,
+      nowMs,
+    )
   } catch (err) {
     if (err instanceof HttpError) throw err
     logServerError('auth/resetPasswordWithToken/update', err)
     throw internalHttpError(err)
+  }
+
+  if (!consumed) {
+    throw publicAuthError(
+      'Ce lien est invalide ou a expiré. Veuillez faire une nouvelle demande.',
+      400,
+    )
   }
 
   return { ok: true }

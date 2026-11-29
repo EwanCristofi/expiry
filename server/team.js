@@ -1,9 +1,17 @@
 import { randomBytes } from 'node:crypto'
-import bcrypt from 'bcryptjs'
 import { publicAuthError } from './auth.js'
 import { createSql } from './db.js'
 import { HttpError, internalHttpError, logServerError } from './httpError.js'
+import {
+  assertPasswordUtf8ByteLimit,
+  hashPasswordWithBcrypt,
+} from './passwordLimit.js'
 import { isPlatformAdmin } from './platformAdmin.js'
+import {
+  prepareSecurityAuditEvent,
+  requireAuditUuid,
+} from './securityAudit.js'
+import { requireStrictBoolean } from './strictBoolean.js'
 
 const BCRYPT_ROUNDS = 12
 
@@ -103,40 +111,76 @@ export async function listTeamMembers(pharmacyId) {
 
 /**
  * @param {string} pharmacyId
+ * @param {string} actorUserId
  * @param {{ email?: string, nom?: string, role?: string, password?: string }} input
  */
-export async function createTeamMember(pharmacyId, input) {
+export async function createTeamMember(pharmacyId, actorUserId, input) {
+  const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
+  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
   const email = String(input?.email ?? '')
     .trim()
     .toLowerCase()
   const nom = String(input?.nom ?? '').trim()
   const role = normalizeRole(input?.role)
-  let password = String(input?.password ?? '')
+  const rawPassword = input?.password
 
   if (!email || !nom) {
     throw publicAuthError('Email et nom obligatoires', 400)
   }
-  if (!password) {
+  let password
+  if (rawPassword == null || rawPassword === '') {
     password = randomBytes(9).toString('base64url')
+  } else {
+    password = assertPasswordUtf8ByteLimit(rawPassword)
   }
   if (password.length < 8) {
     throw publicAuthError('Le mot de passe doit contenir au moins 8 caractères', 400)
   }
 
   const sql = getSql()
-  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS)
+  const passwordHash = await hashPasswordWithBcrypt(password, BCRYPT_ROUNDS)
+  const audit = prepareSecurityAuditEvent({
+    pharmacyId: pharmacy,
+    actorUserId: actor,
+    action: 'team_member_created',
+    result: 'success',
+    metadata: { role },
+  })
 
   try {
+    // Mutation + audit dans une seule instruction (atomique Neon HTTP).
     const rows = await sql`
-      INSERT INTO users (email, password_hash, pharmacy_id, nom, role)
-      VALUES (
-        ${email},
-        ${passwordHash},
-        ${pharmacyId}::uuid,
-        ${nom},
-        ${role}
+      WITH created AS (
+        INSERT INTO users (email, password_hash, pharmacy_id, nom, role)
+        VALUES (
+          ${email},
+          ${passwordHash},
+          ${pharmacy}::uuid,
+          ${nom},
+          ${role}
+        )
+        RETURNING id, email, nom, role, is_active, created_at
+      ),
+      audit AS (
+        INSERT INTO security_audit_logs (
+          pharmacy_id,
+          actor_user_id,
+          action,
+          target_user_id,
+          result,
+          metadata
+        )
+        SELECT
+          ${audit.pharmacyId}::uuid,
+          ${audit.actorUserId}::uuid,
+          ${audit.action},
+          created.id,
+          ${audit.result},
+          ${audit.metadataJson}::jsonb
+        FROM created
+        RETURNING id
       )
-      RETURNING id, email, nom, role, is_active, created_at
+      SELECT id, email, nom, role, is_active, created_at FROM created
     `
     return {
       user: mapMember(rows[0]),
@@ -156,12 +200,22 @@ export async function createTeamMember(pharmacyId, input) {
  * (CTE FOR UPDATE), puis n’applique le soft-disable que s’il resterait ≥1 admin actif.
  * Deux désactivations concurrentes se sérialisent sur ces verrous ligne ; la seconde
  * voit COUNT=1 et n’affecte aucune ligne → 409.
+ * Audit `team_member_deactivated` dans la même instruction (si ligne mise à jour).
  *
  * @param {string} pharmacyId
+ * @param {string} actorUserId
  * @param {string} targetUserId
  */
-async function deactivateTeamMemberAtomic(pharmacyId, targetUserId) {
+async function deactivateTeamMemberAtomic(pharmacyId, actorUserId, targetUserId) {
   const sql = getSql()
+  const audit = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_deactivated',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['is_active'] },
+  })
   const rows = await sql`
     WITH locked_admins AS (
       SELECT id
@@ -170,36 +224,79 @@ async function deactivateTeamMemberAtomic(pharmacyId, targetUserId) {
         AND role = 'admin'
         AND is_active = true
       FOR UPDATE
-    )
-    UPDATE users AS u
-    SET
-      is_active = false,
-      session_version = session_version + 1
-    WHERE u.id = ${targetUserId}::uuid
-      AND u.pharmacy_id = ${pharmacyId}::uuid
-      AND u.is_active = true
-      AND (
-        u.role <> 'admin'
-        OR (SELECT COUNT(*)::int FROM locked_admins) > 1
+    ),
+    updated AS (
+      UPDATE users AS u
+      SET
+        is_active = false,
+        session_version = session_version + 1
+      WHERE u.id = ${targetUserId}::uuid
+        AND u.pharmacy_id = ${pharmacyId}::uuid
+        AND u.is_active = true
+        AND (
+          u.role <> 'admin'
+          OR (SELECT COUNT(*)::int FROM locked_admins) > 1
+        )
+      RETURNING u.id, u.email, u.nom, u.role, u.is_active, u.session_version, u.created_at
+    ),
+    audit AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
       )
-    RETURNING u.id, u.email, u.nom, u.role, u.is_active, u.session_version, u.created_at
+      SELECT
+        ${audit.pharmacyId}::uuid,
+        ${audit.actorUserId}::uuid,
+        ${audit.action},
+        updated.id,
+        ${audit.result},
+        ${audit.metadataJson}::jsonb
+      FROM updated
+      RETURNING id
+    )
+    SELECT id, email, nom, role, is_active, session_version, created_at FROM updated
   `
   return rows[0] ?? null
 }
 
 /**
  * @param {string} pharmacyId
+ * @param {string} actorUserId
  * @param {string} targetUserId
  */
-async function reactivateTeamMemberAtomic(pharmacyId, targetUserId) {
+async function reactivateTeamMemberAtomic(pharmacyId, actorUserId, targetUserId) {
   const sql = getSql()
+  const audit = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_activated',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['is_active'] },
+  })
   const rows = await sql`
-    UPDATE users
-    SET is_active = true
-    WHERE id = ${targetUserId}::uuid
-      AND pharmacy_id = ${pharmacyId}::uuid
-      AND is_active = false
-    RETURNING id, email, nom, role, is_active, session_version, created_at
+    WITH updated AS (
+      UPDATE users
+      SET is_active = true
+      WHERE id = ${targetUserId}::uuid
+        AND pharmacy_id = ${pharmacyId}::uuid
+        AND is_active = false
+      RETURNING id, email, nom, role, is_active, session_version, created_at
+    ),
+    audit AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+      )
+      SELECT
+        ${audit.pharmacyId}::uuid,
+        ${audit.actorUserId}::uuid,
+        ${audit.action},
+        updated.id,
+        ${audit.result},
+        ${audit.metadataJson}::jsonb
+      FROM updated
+      RETURNING id
+    )
+    SELECT id, email, nom, role, is_active, session_version, created_at FROM updated
   `
   return rows[0] ?? null
 }
@@ -218,15 +315,16 @@ export async function setTeamMemberActive(
   targetUserId,
   nextActive,
 ) {
-  if (typeof nextActive !== 'boolean') {
-    throw publicAuthError('is_active doit être un booléen', 400)
-  }
+  const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
+  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
+  const target = requireAuditUuid(targetUserId, 'target_user_id')
+  requireStrictBoolean(nextActive, 'is_active', publicAuthError)
 
-  if (nextActive === false && String(actorUserId) === String(targetUserId)) {
+  if (nextActive === false && String(actor) === String(target)) {
     throw publicAuthError('Vous ne pouvez pas désactiver votre propre compte', 400)
   }
 
-  const current = await findTeamMemberRow(pharmacyId, targetUserId)
+  const current = await findTeamMemberRow(pharmacy, target)
   if (!current) {
     throw publicAuthError('Utilisateur introuvable', 404)
   }
@@ -246,10 +344,10 @@ export async function setTeamMemberActive(
       throw publicAuthError('Compte plateforme protégé', 403)
     }
 
-    const updated = await deactivateTeamMemberAtomic(pharmacyId, targetUserId)
+    const updated = await deactivateTeamMemberAtomic(pharmacy, actor, target)
     if (!updated) {
       // Course possible : dernier admin actif, ou déjà désactivé entre-temps.
-      const again = await findTeamMemberRow(pharmacyId, targetUserId)
+      const again = await findTeamMemberRow(pharmacy, target)
       if (!again) {
         throw publicAuthError('Utilisateur introuvable', 404)
       }
@@ -264,9 +362,9 @@ export async function setTeamMemberActive(
     return mapMember(updated)
   }
 
-  const updated = await reactivateTeamMemberAtomic(pharmacyId, targetUserId)
+  const updated = await reactivateTeamMemberAtomic(pharmacy, actor, target)
   if (!updated) {
-    const again = await findTeamMemberRow(pharmacyId, targetUserId)
+    const again = await findTeamMemberRow(pharmacy, target)
     if (!again) {
       throw publicAuthError('Utilisateur introuvable', 404)
     }
@@ -286,7 +384,11 @@ export async function setTeamMemberActive(
  * Transitions (dernier admin actif, bump session) calculées sur l’état courant
  * de la ligne sous `FOR UPDATE` des admins actifs.
  *
+ * Événements d’audit conditionnels dans la même instruction (params audit en fin
+ * de template pour préserver l’ordre des mocks de test existants).
+ *
  * @param {string} pharmacyId
+ * @param {string} actorUserId
  * @param {string} targetUserId
  * @param {{
  *   hasNomUpdate: boolean,
@@ -299,12 +401,54 @@ export async function setTeamMemberActive(
  *   passwordHash: string | null,
  * }} patch
  */
-async function updateTeamMemberAtomic(pharmacyId, targetUserId, patch) {
+async function updateTeamMemberAtomic(pharmacyId, actorUserId, targetUserId, patch) {
   const sql = getSql()
   const nom = patch.hasNomUpdate ? patch.nom : null
   const role = patch.hasRoleUpdate ? patch.role : null
   const nextActive = patch.hasActiveUpdate ? patch.nextActive : null
   const passwordHash = patch.hasPasswordChange ? patch.passwordHash : null
+
+  const auditUpdated = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_updated',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['nom'] },
+  })
+  const auditRole = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_role_changed',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['role'] },
+  })
+  const auditPassword = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_password_changed',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['password'] },
+  })
+  const auditActivated = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_activated',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['is_active'] },
+  })
+  const auditDeactivated = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action: 'team_member_deactivated',
+    targetUserId,
+    result: 'success',
+    metadata: { changed_fields: ['is_active'] },
+  })
+
   const rows = await sql`
     WITH locked_admins AS (
       SELECT id
@@ -313,55 +457,133 @@ async function updateTeamMemberAtomic(pharmacyId, targetUserId, patch) {
         AND role = 'admin'
         AND is_active = true
       FOR UPDATE
-    )
-    UPDATE users AS u
-    SET
-      nom = CASE
-        WHEN ${patch.hasNomUpdate}::boolean THEN ${nom}
-        ELSE u.nom
-      END,
-      role = CASE
-        WHEN ${patch.hasRoleUpdate}::boolean THEN ${role}
-        ELSE u.role
-      END,
-      password_hash = CASE
-        WHEN ${patch.hasPasswordChange}::boolean THEN ${passwordHash}
-        ELSE u.password_hash
-      END,
-      is_active = CASE
-        WHEN ${patch.hasActiveUpdate}::boolean THEN ${nextActive}
-        ELSE u.is_active
-      END,
-      session_version = u.session_version
-        + CASE WHEN ${patch.hasPasswordChange}::boolean THEN 1 ELSE 0 END
-        + CASE
-            WHEN ${patch.hasActiveUpdate}::boolean
-              AND ${nextActive}::boolean = false
-              AND u.is_active = true
-            THEN 1
-            ELSE 0
-          END
-    WHERE u.id = ${targetUserId}::uuid
-      AND u.pharmacy_id = ${pharmacyId}::uuid
-      AND (
-        NOT (u.role = 'admin' AND u.is_active = true)
-        OR (
-          (
-            CASE
-              WHEN ${patch.hasRoleUpdate}::boolean THEN ${role}
-              ELSE u.role
+    ),
+    updated AS (
+      UPDATE users AS u
+      SET
+        nom = CASE
+          WHEN ${patch.hasNomUpdate}::boolean THEN ${nom}
+          ELSE u.nom
+        END,
+        role = CASE
+          WHEN ${patch.hasRoleUpdate}::boolean THEN ${role}
+          ELSE u.role
+        END,
+        password_hash = CASE
+          WHEN ${patch.hasPasswordChange}::boolean THEN ${passwordHash}
+          ELSE u.password_hash
+        END,
+        is_active = CASE
+          WHEN ${patch.hasActiveUpdate}::boolean THEN ${nextActive}
+          ELSE u.is_active
+        END,
+        session_version = u.session_version
+          + CASE WHEN ${patch.hasPasswordChange}::boolean THEN 1 ELSE 0 END
+          + CASE
+              WHEN ${patch.hasActiveUpdate}::boolean
+                AND ${nextActive}::boolean = false
+                AND u.is_active = true
+              THEN 1
+              ELSE 0
             END
-          ) = 'admin'
-          AND (
-            CASE
-              WHEN ${patch.hasActiveUpdate}::boolean THEN ${nextActive}
-              ELSE u.is_active
-            END
-          ) = true
+      WHERE u.id = ${targetUserId}::uuid
+        AND u.pharmacy_id = ${pharmacyId}::uuid
+        AND (
+          NOT (u.role = 'admin' AND u.is_active = true)
+          OR (
+            (
+              CASE
+                WHEN ${patch.hasRoleUpdate}::boolean THEN ${role}
+                ELSE u.role
+              END
+            ) = 'admin'
+            AND (
+              CASE
+                WHEN ${patch.hasActiveUpdate}::boolean THEN ${nextActive}
+                ELSE u.is_active
+              END
+            ) = true
+          )
+          OR (SELECT COUNT(*)::int FROM locked_admins) > 1
         )
-        OR (SELECT COUNT(*)::int FROM locked_admins) > 1
+      RETURNING u.id, u.email, u.nom, u.role, u.is_active, u.session_version, u.created_at
+    ),
+    audit_updated AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
       )
-    RETURNING u.id, u.email, u.nom, u.role, u.is_active, u.session_version, u.created_at
+      SELECT
+        ${auditUpdated.pharmacyId}::uuid,
+        ${auditUpdated.actorUserId}::uuid,
+        ${auditUpdated.action},
+        updated.id,
+        ${auditUpdated.result},
+        ${auditUpdated.metadataJson}::jsonb
+      FROM updated
+      WHERE ${patch.hasNomUpdate}::boolean
+      RETURNING 1
+    ),
+    audit_role AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+      )
+      SELECT
+        ${auditRole.pharmacyId}::uuid,
+        ${auditRole.actorUserId}::uuid,
+        ${auditRole.action},
+        updated.id,
+        ${auditRole.result},
+        ${auditRole.metadataJson}::jsonb
+      FROM updated
+      WHERE ${patch.hasRoleUpdate}::boolean
+      RETURNING 1
+    ),
+    audit_password AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+      )
+      SELECT
+        ${auditPassword.pharmacyId}::uuid,
+        ${auditPassword.actorUserId}::uuid,
+        ${auditPassword.action},
+        updated.id,
+        ${auditPassword.result},
+        ${auditPassword.metadataJson}::jsonb
+      FROM updated
+      WHERE ${patch.hasPasswordChange}::boolean
+      RETURNING 1
+    ),
+    audit_activated AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+      )
+      SELECT
+        ${auditActivated.pharmacyId}::uuid,
+        ${auditActivated.actorUserId}::uuid,
+        ${auditActivated.action},
+        updated.id,
+        ${auditActivated.result},
+        ${auditActivated.metadataJson}::jsonb
+      FROM updated
+      WHERE ${patch.hasActiveUpdate}::boolean AND ${nextActive}::boolean = true
+      RETURNING 1
+    ),
+    audit_deactivated AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+      )
+      SELECT
+        ${auditDeactivated.pharmacyId}::uuid,
+        ${auditDeactivated.actorUserId}::uuid,
+        ${auditDeactivated.action},
+        updated.id,
+        ${auditDeactivated.result},
+        ${auditDeactivated.metadataJson}::jsonb
+      FROM updated
+      WHERE ${patch.hasActiveUpdate}::boolean AND ${nextActive}::boolean = false
+      RETURNING 1
+    )
+    SELECT id, email, nom, role, is_active, session_version, created_at FROM updated
   `
   return rows[0] ?? null
 }
@@ -378,16 +600,23 @@ export async function updateTeamMember(
   targetUserId,
   input,
 ) {
+  const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
+  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
+  const target = requireAuditUuid(targetUserId, 'target_user_id')
   const hasNomUpdate = input?.nom !== undefined
   const hasRoleUpdate = input?.role !== undefined
   const hasActiveUpdate = Object.prototype.hasOwnProperty.call(
     input ?? {},
     'is_active',
   )
-  const password =
-    input?.password != null && String(input.password) !== ''
-      ? String(input.password)
-      : ''
+  const rawPassword = input?.password
+  const wantsPasswordChange =
+    rawPassword != null && rawPassword !== ''
+  /** @type {string} */
+  let password = ''
+  if (wantsPasswordChange) {
+    password = assertPasswordUtf8ByteLimit(rawPassword)
+  }
   const hasPasswordChange = Boolean(password)
   const hasProfileUpdate = hasNomUpdate || hasRoleUpdate || hasPasswordChange
 
@@ -395,18 +624,13 @@ export async function updateTeamMember(
     throw publicAuthError('Aucune modification fournie', 400)
   }
 
-  if (hasActiveUpdate && typeof input.is_active !== 'boolean') {
-    throw publicAuthError('is_active doit être un booléen', 400)
+  if (hasActiveUpdate) {
+    requireStrictBoolean(input.is_active, 'is_active', publicAuthError)
   }
 
   // is_active seul : réutilise le chemin soft-disable / réactivation dédié.
   if (!hasProfileUpdate && hasActiveUpdate) {
-    return setTeamMemberActive(
-      pharmacyId,
-      actorUserId,
-      targetUserId,
-      input.is_active,
-    )
+    return setTeamMemberActive(pharmacy, actor, target, input.is_active)
   }
 
   const nextNom = hasNomUpdate ? String(input.nom).trim() : null
@@ -420,7 +644,7 @@ export async function updateTeamMember(
   const nextActive = hasActiveUpdate ? input.is_active : null
 
   if (hasActiveUpdate && nextActive === false) {
-    if (String(actorUserId) === String(targetUserId)) {
+    if (String(actor) === String(target)) {
       throw publicAuthError('Vous ne pouvez pas désactiver votre propre compte', 400)
     }
   }
@@ -434,7 +658,7 @@ export async function updateTeamMember(
 
   // Lecture uniquement pour existence / garde plateforme — jamais pour réécrire
   // les champs non fournis (valeurs effectives résolues en SQL sur u.*).
-  const current = await findTeamMemberRow(pharmacyId, targetUserId)
+  const current = await findTeamMemberRow(pharmacy, target)
   if (!current) {
     throw publicAuthError('Utilisateur introuvable', 404)
   }
@@ -451,11 +675,11 @@ export async function updateTeamMember(
   }
 
   const passwordHash = hasPasswordChange
-    ? await bcrypt.hash(password, BCRYPT_ROUNDS)
+    ? await hashPasswordWithBcrypt(password, BCRYPT_ROUNDS)
     : null
 
   try {
-    const updated = await updateTeamMemberAtomic(pharmacyId, targetUserId, {
+    const updated = await updateTeamMemberAtomic(pharmacy, actor, target, {
       hasNomUpdate,
       nom: nextNom,
       hasRoleUpdate,
@@ -467,7 +691,7 @@ export async function updateTeamMember(
     })
 
     if (!updated) {
-      const again = await findTeamMemberRow(pharmacyId, targetUserId)
+      const again = await findTeamMemberRow(pharmacy, target)
       if (!again) {
         throw publicAuthError('Utilisateur introuvable', 404)
       }
@@ -507,7 +731,11 @@ export async function updateTeamMember(
  * @param {string} targetUserId
  */
 export async function deleteTeamMember(pharmacyId, actorUserId, targetUserId) {
-  if (String(actorUserId) === String(targetUserId)) {
+  const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
+  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
+  const target = requireAuditUuid(targetUserId, 'target_user_id')
+
+  if (String(actor) === String(target)) {
     throw publicAuthError('Vous ne pouvez pas supprimer votre propre compte', 400)
   }
 
@@ -516,8 +744,8 @@ export async function deleteTeamMember(pharmacyId, actorUserId, targetUserId) {
     const existing = await sql`
       SELECT id, role
       FROM users
-      WHERE id = ${targetUserId}::uuid
-        AND pharmacy_id = ${pharmacyId}::uuid
+      WHERE id = ${target}::uuid
+        AND pharmacy_id = ${pharmacy}::uuid
       LIMIT 1
     `
     const current = existing[0]
@@ -529,7 +757,7 @@ export async function deleteTeamMember(pharmacyId, actorUserId, targetUserId) {
       const [{ count }] = await sql`
         SELECT COUNT(*)::int AS count
         FROM users
-        WHERE pharmacy_id = ${pharmacyId}::uuid
+        WHERE pharmacy_id = ${pharmacy}::uuid
           AND role = 'admin'
       `
       if (count <= 1) {
@@ -540,11 +768,41 @@ export async function deleteTeamMember(pharmacyId, actorUserId, targetUserId) {
       }
     }
 
-    await sql`
-      DELETE FROM users
-      WHERE id = ${targetUserId}::uuid
-        AND pharmacy_id = ${pharmacyId}::uuid
+    const audit = prepareSecurityAuditEvent({
+      pharmacyId: pharmacy,
+      actorUserId: actor,
+      action: 'team_member_deleted',
+      targetUserId: target,
+      result: 'success',
+    })
+
+    // DELETE + audit atomiques ; pas de FK users sur target (rétention après delete).
+    const deleted = await sql`
+      WITH deleted AS (
+        DELETE FROM users
+        WHERE id = ${target}::uuid
+          AND pharmacy_id = ${pharmacy}::uuid
+        RETURNING id
+      ),
+      audit AS (
+        INSERT INTO security_audit_logs (
+          pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+        )
+        SELECT
+          ${audit.pharmacyId}::uuid,
+          ${audit.actorUserId}::uuid,
+          ${audit.action},
+          deleted.id,
+          ${audit.result},
+          ${audit.metadataJson}::jsonb
+        FROM deleted
+        RETURNING id
+      )
+      SELECT id FROM deleted
     `
+    if (!deleted[0]) {
+      throw publicAuthError('Utilisateur introuvable', 404)
+    }
   } catch (err) {
     if (err instanceof HttpError) throw err
     logServerError('team/deleteTeamMember', err)

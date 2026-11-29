@@ -303,8 +303,9 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
             store: {
               findUserByEmail: async () => null,
               saveResetTokenHash: async () => {},
+              clearResetTokenHashIfMatch: async () => false,
               findUserByResetTokenHash: async () => null,
-              consumeResetToken: async () => {},
+              consumeResetToken: async () => false,
             },
           }),
         (err) => {
@@ -322,10 +323,11 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
             store: {
               findUserByEmail: async () => null,
               saveResetTokenHash: async () => {},
+              clearResetTokenHashIfMatch: async () => false,
               findUserByResetTokenHash: async () => {
                 throw new Error('Timeout Neon')
               },
-              consumeResetToken: async () => {},
+              consumeResetToken: async () => false,
             },
           }),
         (err) => {
@@ -345,8 +347,9 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
                 throw new Error('syntax error')
               },
               saveResetTokenHash: async () => {},
+              clearResetTokenHashIfMatch: async () => false,
               findUserByResetTokenHash: async () => null,
-              consumeResetToken: async () => {},
+              consumeResetToken: async () => false,
             },
           }),
         (err) => {
@@ -527,7 +530,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
       })
       await assert.rejects(
         () =>
-          createTeamMember(PHARMACY_ID, {
+          createTeamMember(PHARMACY_ID, USER_ID, {
             email: 'x@y.z',
             nom: 'X',
             role: 'staff',
@@ -550,7 +553,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
       })
       await assert.rejects(
         () =>
-          createTeamMember(PHARMACY_ID, {
+          createTeamMember(PHARMACY_ID, USER_ID, {
             email: 'x@y.z',
             nom: 'X',
             role: 'staff',
@@ -570,7 +573,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
 
     it('identifiant manquant → 400 publique', async () => {
       await assert.rejects(
-        () => updatePharmacyStatus('', 'ACTIVE'),
+        () => updatePharmacyStatus('', 'ACTIVE', USER_ID),
         (err) => {
           assert.equal(err.status, 400)
           assert.equal(err.expose, true)
@@ -588,7 +591,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
         return sql
       })
       await assert.rejects(
-        () => updatePharmacyStatus(PHARMACY_ID, 'SUSPENDED'),
+        () => updatePharmacyStatus(PHARMACY_ID, 'SUSPENDED', USER_ID),
         (err) => {
           assert.equal(err.status, 404)
           assert.equal(err.expose, true)
@@ -601,7 +604,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
 
     it('statut invalide → 400', async () => {
       await assert.rejects(
-        () => updatePharmacyStatus(PHARMACY_ID, /** @type {any} */ ('TRIAL')),
+        () => updatePharmacyStatus(PHARMACY_ID, /** @type {any} */ ('TRIAL'), USER_ID),
         (err) => {
           assert.equal(err.status, 400)
           assert.match(err.message, /Statut invalide/)
@@ -622,7 +625,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
         return sql
       })
       await assert.rejects(
-        () => updatePharmacyStatus(PHARMACY_ID, 'SUSPENDED'),
+        () => updatePharmacyStatus(PHARMACY_ID, 'SUSPENDED', USER_ID),
         (err) => {
           const c = classifyHttpError(err)
           assert.equal(c.status, 500)
@@ -1284,6 +1287,51 @@ describe('Logs — aucune fuite de données sensibles', () => {
     assert.equal(meta.pgCode, '23505')
     assert.equal('message' in meta, false)
     assert.doesNotMatch(JSON.stringify(meta), /leak@example|SuperSecret|postgres:\/\/|eyJhbGci/)
+  })
+
+  it('F09-03 — UUID valide propagé dans buildSafeErrorLogMeta', () => {
+    const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const meta = buildSafeErrorLogMeta(
+      new Error('x'),
+      { status: 500 },
+      { method: 'GET', path: '/api/x', requestId: id },
+    )
+    assert.equal(meta.requestId, id)
+    assert.doesNotMatch(JSON.stringify(meta), /leak@example|SuperSecret|postgres:\/\/|eyJhbGci/)
+  })
+
+  it('F09-03 — requestId caractères interdits / CR-LF / trop long rejetés', () => {
+    const base = { status: 500 }
+    assert.equal(
+      buildSafeErrorLogMeta(new Error('x'), base, {
+        requestId: 'attacker-chosen',
+      }).requestId,
+      undefined,
+    )
+    assert.equal(
+      buildSafeErrorLogMeta(new Error('x'), base, {
+        requestId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\nFAKE',
+      }).requestId,
+      undefined,
+    )
+    assert.equal(
+      buildSafeErrorLogMeta(new Error('x'), base, {
+        requestId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\r\ninject',
+      }).requestId,
+      undefined,
+    )
+    assert.equal(
+      buildSafeErrorLogMeta(new Error('x'), base, {
+        requestId: `${'a'.repeat(100)}-${'b'.repeat(100)}`,
+      }).requestId,
+      undefined,
+    )
+    assert.equal(
+      buildSafeErrorLogMeta(new Error('x'), base, {
+        requestId: 'a'.repeat(129),
+      }).requestId,
+      undefined,
+    )
   })
 
   it('erreur métier 4xx → pas de logHttpError', () => {

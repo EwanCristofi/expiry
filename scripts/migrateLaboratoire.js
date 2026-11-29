@@ -1,5 +1,8 @@
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
+
+const SCRIPT = 'migrateLaboratoire'
 
 dotenv.config({ path: '.env.local' })
 dotenv.config({ path: '.env' })
@@ -7,7 +10,13 @@ dotenv.config({ path: '.env' })
 const dbUrl = process.env.VITE_NEON_DATABASE_URL || process.env.DATABASE_URL
 
 if (!dbUrl) {
-  console.error('❌ VITE_NEON_DATABASE_URL non trouvée dans .env.local')
+  logCliFailure(
+    new CliSafeError('VITE_NEON_DATABASE_URL non trouvée dans .env.local', {
+      code: 'MISSING_DATABASE_URL',
+      step: 'config',
+    }),
+    { script: SCRIPT },
+  )
   process.exit(1)
 }
 
@@ -51,6 +60,6 @@ async function migrate() {
 }
 
 migrate().catch((err) => {
-  console.error('❌ Migration échouée:', err)
+  logCliFailure(err, { script: SCRIPT, step: 'migrate' })
   process.exit(1)
 })

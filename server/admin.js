@@ -5,6 +5,10 @@ import {
   logServerError,
   publicHttpError,
 } from './httpError.js'
+import {
+  prepareSecurityAuditEvent,
+  requireAuditUuid,
+} from './securityAudit.js'
 
 /** @typedef {'TRIAL' | 'ACTIVE' | 'SUSPENDED'} PharmacyStatus */
 
@@ -289,7 +293,8 @@ function mapPharmacyRow(row) {
  * 1. verrouille la pharmacie (`FOR UPDATE`) ;
  * 2. met à jour `pharmacies.status` ;
  * 3. n’incrémente `users.session_version` que si l’on passe réellement
- *    d’un statut ≠ SUSPENDED vers SUSPENDED.
+ *    d’un statut ≠ SUSPENDED vers SUSPENDED ;
+ * 4. écrit l’événement d’audit (même instruction).
  *
  * Atomicité : une statement = une transaction implicite Neon/PostgreSQL.
  * Deux suspensions concurrentes se sérialisent sur le verrou ligne pharmacie ;
@@ -297,9 +302,18 @@ function mapPharmacyRow(row) {
  *
  * @param {string} pharmacyId
  * @param {'ACTIVE' | 'SUSPENDED'} status
+ * @param {string} actorUserId
  */
-async function updatePharmacyStatusAtomic(pharmacyId, status) {
+async function updatePharmacyStatusAtomic(pharmacyId, status, actorUserId) {
   const sql = getSql()
+  const action =
+    status === 'SUSPENDED' ? 'pharmacy_suspended' : 'pharmacy_reactivated'
+  const audit = prepareSecurityAuditEvent({
+    pharmacyId,
+    actorUserId,
+    action,
+    result: 'success',
+  })
   const rows = await sql`
     WITH locked AS (
       SELECT id, status AS previous_status
@@ -329,6 +343,20 @@ async function updatePharmacyStatusAtomic(pharmacyId, status) {
         AND upper(trim(upd.previous_status::text)) IS DISTINCT FROM 'SUSPENDED'
         AND upper(trim(upd.status::text)) = 'SUSPENDED'
       RETURNING u.id
+    ),
+    audit AS (
+      INSERT INTO security_audit_logs (
+        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
+      )
+      SELECT
+        updated.id,
+        ${audit.actorUserId}::uuid,
+        ${audit.action},
+        NULL::uuid,
+        ${audit.result},
+        ${audit.metadataJson}::jsonb
+      FROM updated
+      RETURNING id
     )
     SELECT
       id,
@@ -350,9 +378,11 @@ async function updatePharmacyStatusAtomic(pharmacyId, status) {
  *
  * @param {string} pharmacyId
  * @param {'ACTIVE' | 'SUSPENDED'} nextStatus
+ * @param {string} actorUserId administrateur plateforme authentifié (serveur)
  */
-export async function updatePharmacyStatus(pharmacyId, nextStatus) {
+export async function updatePharmacyStatus(pharmacyId, nextStatus, actorUserId) {
   const id = String(pharmacyId || '').trim()
+  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
   const status = normalizePharmacyStatus(nextStatus)
   if (!id) throw publicHttpError('Identifiant pharmacie manquant', 400)
   if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
@@ -362,7 +392,7 @@ export async function updatePharmacyStatus(pharmacyId, nextStatus) {
   let lastErr
   for (let attempt = 1; attempt <= STATUS_UPDATE_MAX_ATTEMPTS; attempt += 1) {
     try {
-      const row = await updatePharmacyStatusAtomic(id, status)
+      const row = await updatePharmacyStatusAtomic(id, status, actor)
       if (!row) throw publicHttpError('Pharmacie introuvable', 404)
       return mapPharmacyRow(row)
     } catch (err) {

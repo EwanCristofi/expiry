@@ -5,12 +5,21 @@ import {
   Eye,
   EyeOff,
   CalendarClock,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw,
 } from 'lucide-react'
 import {
   listExpiryChecks,
+  listExpiryCheckSummary,
   setScanVerified,
 } from '../services/productService.js'
+import {
+  EXPIRY_CHECKS_PAGE_SIZE,
+  applyExpiryChecksPageResult,
+  getExpiryChecksPaginationMeta,
+  shouldReloadListAfterVerify,
+} from '../utils/expiryChecksPagination.js'
 
 const MONTH_LABELS = [
   'Janvier',
@@ -27,6 +36,8 @@ const MONTH_LABELS = [
   'Décembre',
 ]
 
+const PAGE_SIZE = EXPIRY_CHECKS_PAGE_SIZE
+
 function currentControlMonth(now = new Date()) {
   return { year: now.getFullYear(), month: now.getMonth() + 1 }
 }
@@ -37,25 +48,8 @@ function formatExpiryDate(isoDate) {
   return `${d}/${m}/${y}`
 }
 
-function compareItems(a, b, sort) {
-  const byVerified = Number(a.is_verified) - Number(b.is_verified)
-  if (byVerified !== 0) return byVerified
-
-  if (sort === 'name') {
-    const byName = a.nom_produit.localeCompare(b.nom_produit, 'fr')
-    if (byName !== 0) return byName
-    return String(b.date_scan ?? '').localeCompare(String(a.date_scan ?? ''))
-  }
-
-  const byScan = String(a.date_scan ?? '').localeCompare(
-    String(b.date_scan ?? ''),
-  )
-  if (byScan !== 0) return byScan
-  return a.nom_produit.localeCompare(b.nom_produit, 'fr')
-}
-
 /**
- * Contrôle terrain simplifié : mois → zone → liste.
+ * Contrôle terrain : mois → zone (agrégats serveur) → liste paginée.
  *
  * @param {{
  *   zones: Array<{ id: number, nom_zone: string }>,
@@ -78,7 +72,15 @@ export default function ExpiryControlView({
   const [showVerified, setShowVerified] = useState(false)
   const [sort, setSort] = useState('date')
   const [items, setItems] = useState([])
-  const [loading, setLoading] = useState(false)
+  const [listTotal, setListTotal] = useState(0)
+  const [offset, setOffset] = useState(0)
+  const [summary, setSummary] = useState({
+    zones: [],
+    total: 0,
+    pending: 0,
+  })
+  const [loadingSummary, setLoadingSummary] = useState(false)
+  const [loadingList, setLoadingList] = useState(false)
   const [pendingIds, setPendingIds] = useState(() => new Set())
   const [zoneReady, setZoneReady] = useState(false)
   const didApplyInitialZone = useRef(false)
@@ -92,108 +94,120 @@ export default function ExpiryControlView({
     setMonth(nextMonth)
     setYear(nextYear)
     setSort('date')
+    setOffset(0)
+    setZoneId(null)
+    didApplyInitialZone.current = false
   }
+
+  const loadSummary = useCallback(async () => {
+    if (!zoneReady || zonesLoading) return
+    if (!zones.length) {
+      setSummary({ zones: [], total: 0, pending: 0 })
+      return
+    }
+
+    setLoadingSummary(true)
+    try {
+      const data = await listExpiryCheckSummary({ year, month })
+      setSummary({
+        zones: data.zones ?? [],
+        total: Number(data.total ?? 0),
+        pending: Number(data.pending ?? 0),
+      })
+    } catch (err) {
+      setSummary({ zones: [], total: 0, pending: 0 })
+      onError?.(err?.message || 'Impossible de charger le résumé des zones.')
+    } finally {
+      setLoadingSummary(false)
+    }
+  }, [year, month, zoneReady, zonesLoading, zones.length, onError])
 
   const loadItems = useCallback(async () => {
     if (!zoneReady || zonesLoading) return
     if (!zones.length) {
       setItems([])
+      setListTotal(0)
       return
     }
 
-    setLoading(true)
+    setLoadingList(true)
     try {
-      const rows = await listExpiryChecks({
+      const page = await listExpiryChecks({
         year,
         month,
-        zoneId: null,
-        status: 'all',
+        zoneId,
+        status: showVerified ? 'all' : 'unverified',
         sort,
+        limit: PAGE_SIZE,
+        offset,
       })
-      setItems([...rows].sort((a, b) => compareItems(a, b, sort)))
+      const applied = applyExpiryChecksPageResult(page, offset, PAGE_SIZE)
+      setItems(applied.items)
+      setListTotal(applied.listTotal)
+      // Resync offset serveur (+ recul si page vide).
+      if (applied.offset !== offset) {
+        setOffset(applied.offset)
+      }
     } catch (err) {
       setItems([])
+      setListTotal(0)
       onError?.(err?.message || 'Impossible de charger les produits.')
     } finally {
-      setLoading(false)
+      setLoadingList(false)
     }
-  }, [year, month, sort, zoneReady, zonesLoading, zones.length, onError])
+  }, [
+    year,
+    month,
+    zoneId,
+    showVerified,
+    sort,
+    offset,
+    zoneReady,
+    zonesLoading,
+    zones.length,
+    onError,
+  ])
+
+  useEffect(() => {
+    loadSummary()
+  }, [loadSummary])
 
   useEffect(() => {
     loadItems()
   }, [loadItems])
 
-  const zonesWithProducts = useMemo(() => {
-    const zoneNameById = new Map(zones.map((z) => [z.id, z.nom_zone]))
-    /** @type {Map<number, { id: number, nom_zone: string, total: number, pending: number }>} */
-    const byId = new Map()
+  const zonesWithProducts = summary.zones
 
-    for (const item of items) {
-      if (item.zone_id == null) continue
-      const existing = byId.get(item.zone_id)
-      if (existing) {
-        existing.total += 1
-        if (!item.is_verified) existing.pending += 1
-      } else {
-        byId.set(item.zone_id, {
-          id: item.zone_id,
-          nom_zone:
-            item.nom_zone ||
-            zoneNameById.get(item.zone_id) ||
-            `Zone ${item.zone_id}`,
-          total: 1,
-          pending: item.is_verified ? 0 : 1,
-        })
-      }
-    }
-
-    return [...byId.values()].sort((a, b) =>
-      a.nom_zone.localeCompare(b.nom_zone, 'fr'),
-    )
-  }, [items, zones])
-
-  const totalForMonth = items.length
+  const totalForMonth = summary.total
 
   // Appliquer une fois la zone active du scan, si elle a des produits ce mois.
   useEffect(() => {
-    if (!zoneReady || loading || didApplyInitialZone.current) return
+    if (!zoneReady || loadingSummary || didApplyInitialZone.current) return
     didApplyInitialZone.current = true
     if (
       initialZoneId &&
       zonesWithProducts.some((z) => z.id === initialZoneId)
     ) {
       setZoneId(initialZoneId)
+      setOffset(0)
     }
-  }, [zoneReady, loading, zonesWithProducts, initialZoneId])
+  }, [zoneReady, loadingSummary, zonesWithProducts, initialZoneId])
 
   // Si la zone choisie n’a plus de produit ce mois-là, revenir à « Toutes ».
   useEffect(() => {
-    if (!zoneReady || loading) return
+    if (!zoneReady || loadingSummary) return
     setZoneId((prev) => {
       if (prev == null) return null
       if (zonesWithProducts.some((z) => z.id === prev)) return prev
       return null
     })
-  }, [zonesWithProducts, zoneReady, loading])
-
-  const scopedItems = useMemo(() => {
-    const inZone =
-      zoneId == null
-        ? items
-        : items.filter((item) => item.zone_id === zoneId)
-    const visible = showVerified
-      ? inZone
-      : inZone.filter((item) => !item.is_verified)
-    return [...visible].sort((a, b) => compareItems(a, b, sort))
-  }, [items, zoneId, showVerified, sort])
+  }, [zonesWithProducts, zoneReady, loadingSummary])
 
   const pendingCount = useMemo(() => {
-    const inZone =
-      zoneId == null
-        ? items
-        : items.filter((item) => item.zone_id === zoneId)
-    return inZone.filter((item) => !item.is_verified).length
-  }, [items, zoneId])
+    if (zoneId == null) return summary.pending
+    const zone = zonesWithProducts.find((z) => z.id === zoneId)
+    return zone?.pending ?? 0
+  }, [zoneId, summary.pending, zonesWithProducts])
 
   const yearOptions = useMemo(() => {
     const years = new Set(
@@ -203,33 +217,78 @@ export default function ExpiryControlView({
     return [...years].sort((a, b) => a - b)
   }, [nowMonth.year, year])
 
+  const paginationMeta = useMemo(
+    () =>
+      getExpiryChecksPaginationMeta({
+        total: listTotal,
+        offset,
+        pageSize: PAGE_SIZE,
+      }),
+    [listTotal, offset],
+  )
+  const {
+    accessibleTotal,
+    truncated: listTruncated,
+    pageCount,
+    pageIndex,
+    hasPrevPage,
+    hasNextPage,
+    cappedMessage,
+  } = paginationMeta
+  const rangeStart = accessibleTotal === 0 ? 0 : offset + 1
+  const rangeEnd = Math.min(offset + items.length, accessibleTotal)
+
   async function handleToggle(item) {
     if (pendingIds.has(item.id)) return
 
     const nextVerified = !item.is_verified
+    const reloadList = shouldReloadListAfterVerify({
+      showVerified,
+      nextVerified,
+    })
     setPendingIds((prev) => new Set(prev).add(item.id))
 
-    setItems((prev) =>
-      prev
-        .map((row) =>
+    // Mise à jour optimiste locale.
+    if (reloadList) {
+      setItems((prev) => prev.filter((row) => row.id !== item.id))
+      setListTotal((prev) => Math.max(0, prev - 1))
+    } else {
+      setItems((prev) =>
+        prev.map((row) =>
           row.id === item.id ? { ...row, is_verified: nextVerified } : row,
-        )
-        .sort((a, b) => compareItems(a, b, sort)),
-    )
+        ),
+      )
+    }
+
+    // Compteurs de zone : ajustement optimiste.
+    setSummary((prev) => {
+      const delta = nextVerified ? -1 : 1
+      const zones = prev.zones.map((z) => {
+        if (z.id !== item.zone_id) return z
+        return {
+          ...z,
+          pending: Math.max(0, z.pending + delta),
+        }
+      })
+      return {
+        zones,
+        total: prev.total,
+        pending: Math.max(0, prev.pending + delta),
+      }
+    })
 
     try {
       await setScanVerified(item.id, nextVerified)
+      // Refill page + agrégats si le produit a quitté la liste ; sinon résumé seul.
+      if (reloadList) {
+        await Promise.all([loadItems(), loadSummary()])
+      } else {
+        void loadSummary()
+      }
     } catch (err) {
-      setItems((prev) =>
-        prev
-          .map((row) =>
-            row.id === item.id
-              ? { ...row, is_verified: item.is_verified }
-              : row,
-          )
-          .sort((a, b) => compareItems(a, b, sort)),
-      )
       onError?.(err?.message || 'Échec de la mise à jour.')
+      // Recharger page + résumé pour annuler l'optimiste.
+      await Promise.all([loadItems(), loadSummary()])
     } finally {
       setPendingIds((prev) => {
         const next = new Set(prev)
@@ -241,6 +300,7 @@ export default function ExpiryControlView({
 
   const showZoneOnRows = zoneId == null
   const hasProductsThisMonth = totalForMonth > 0
+  const loading = loadingSummary || loadingList
 
   return (
     <div className="flex w-full max-w-3xl flex-col gap-3">
@@ -308,7 +368,7 @@ export default function ExpiryControlView({
           </button>
         </div>
 
-        {/* Ligne 3 — zones (uniquement celles avec produits ce mois) */}
+        {/* Ligne 3 — zones (agrégats serveur du mois) */}
         <div className="mt-2">
           <label className="sr-only" htmlFor="control-zone-select">
             Zone
@@ -320,6 +380,7 @@ export default function ExpiryControlView({
             onChange={(e) => {
               const value = e.target.value
               setZoneId(value === '' ? null : Number(value))
+              setOffset(0)
             }}
             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/20 disabled:bg-slate-50 disabled:text-slate-400"
           >
@@ -346,7 +407,10 @@ export default function ExpiryControlView({
         <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-3 py-2">
           <button
             type="button"
-            onClick={() => setShowVerified((v) => !v)}
+            onClick={() => {
+              setShowVerified((v) => !v)
+              setOffset(0)
+            }}
             aria-pressed={showVerified}
             className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition ${
               showVerified
@@ -369,7 +433,10 @@ export default function ExpiryControlView({
 
           <button
             type="button"
-            onClick={() => setSort((s) => (s === 'date' ? 'name' : 'date'))}
+            onClick={() => {
+              setSort((s) => (s === 'date' ? 'name' : 'date'))
+              setOffset(0)
+            }}
             className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-slate-500 transition hover:bg-slate-50 hover:text-slate-700"
             title="Changer le tri"
           >
@@ -399,7 +466,7 @@ export default function ExpiryControlView({
               Aucun scan enregistré pour {MONTH_LABELS[month - 1]} {year}.
             </p>
           </div>
-        ) : scopedItems.length === 0 ? (
+        ) : listTotal === 0 ? (
           <div className="px-4 py-10 text-center">
             <p className="text-base font-medium text-teal-800">
               Rien à contrôler
@@ -409,85 +476,143 @@ export default function ExpiryControlView({
             </p>
           </div>
         ) : (
-          <ul className="divide-y divide-slate-100">
-            {scopedItems.map((item) => {
-              const pending = pendingIds.has(item.id)
-              const verified = item.is_verified
-              return (
-                <li key={item.id}>
+          <>
+            <ul className="divide-y divide-slate-100">
+              {items.map((item) => {
+                const pending = pendingIds.has(item.id)
+                const verified = item.is_verified
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      disabled={pending}
+                      onClick={() => handleToggle(item)}
+                      className={`flex w-full items-center gap-3 px-4 py-4 text-left transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-teal-700 disabled:opacity-60 active:bg-teal-50 sm:gap-4 sm:px-5 ${
+                        verified
+                          ? 'bg-slate-50 hover:bg-slate-100'
+                          : 'bg-white hover:bg-teal-50/60'
+                      }`}
+                      aria-label={
+                        verified
+                          ? `Dé-flaguer ${item.nom_produit}`
+                          : `Marquer ${item.nom_produit} comme vérifié`
+                      }
+                    >
+                      <span
+                        className={`flex size-11 shrink-0 items-center justify-center rounded-full border-2 transition ${
+                          verified
+                            ? 'border-slate-300 bg-slate-200 text-slate-500'
+                            : 'border-teal-600 bg-teal-50 text-teal-700'
+                        }`}
+                        aria-hidden
+                      >
+                        {verified ? (
+                          <RotateCcw className="size-4" />
+                        ) : (
+                          <Check className="size-5" strokeWidth={2.5} />
+                        )}
+                      </span>
+
+                      <span className="min-w-0 flex-1">
+                        <span
+                          className={`block text-[15px] font-semibold leading-snug sm:text-base ${
+                            verified
+                              ? 'text-slate-400 line-through'
+                              : 'text-slate-900'
+                          }`}
+                        >
+                          {item.nom_produit}
+                        </span>
+                        <span
+                          className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs sm:text-sm ${
+                            verified ? 'text-slate-400' : 'text-slate-500'
+                          }`}
+                        >
+                          {showZoneOnRows && item.nom_zone ? (
+                            <>
+                              <span className="font-medium text-teal-800/80">
+                                {item.nom_zone}
+                              </span>
+                              <span aria-hidden>·</span>
+                            </>
+                          ) : null}
+                          <span className="font-mono tracking-tight">
+                            {item.code_gtin}
+                          </span>
+                          <span aria-hidden>·</span>
+                          <span className="font-medium tabular-nums text-slate-700">
+                            {formatExpiryDate(item.date_peremption)}
+                          </span>
+                          {item.quantite > 1 ? (
+                            <>
+                              <span aria-hidden>·</span>
+                              <span>×{item.quantite}</span>
+                            </>
+                          ) : null}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+
+            {listTruncated && cappedMessage ? (
+              <p
+                className="border-t border-amber-100 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                role="status"
+              >
+                {cappedMessage}
+                {listTotal > accessibleTotal
+                  ? ` (${accessibleTotal} consultables sur ${listTotal}).`
+                  : ''}
+              </p>
+            ) : null}
+
+            {accessibleTotal > PAGE_SIZE || pageCount > 1 ? (
+              <div className="flex items-center justify-between gap-2 border-t border-slate-100 px-3 py-2.5">
+                <p className="text-xs tabular-nums text-slate-500">
+                  {rangeStart}–{rangeEnd} sur {accessibleTotal}
+                  {listTruncated ? ` (${listTotal} au total)` : ''}
+                  <span className="sr-only">
+                    {' '}
+                    (page {pageIndex} sur {pageCount})
+                  </span>
+                </p>
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    disabled={pending}
-                    onClick={() => handleToggle(item)}
-                    className={`flex w-full items-center gap-3 px-4 py-4 text-left transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-teal-700 disabled:opacity-60 active:bg-teal-50 sm:gap-4 sm:px-5 ${
-                      verified
-                        ? 'bg-slate-50 hover:bg-slate-100'
-                        : 'bg-white hover:bg-teal-50/60'
-                    }`}
-                    aria-label={
-                      verified
-                        ? `Dé-flaguer ${item.nom_produit}`
-                        : `Marquer ${item.nom_produit} comme vérifié`
+                    disabled={!hasPrevPage || loadingList}
+                    onClick={() =>
+                      setOffset((prev) => Math.max(0, prev - PAGE_SIZE))
                     }
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                    aria-label="Page précédente"
                   >
-                    <span
-                      className={`flex size-11 shrink-0 items-center justify-center rounded-full border-2 transition ${
-                        verified
-                          ? 'border-slate-300 bg-slate-200 text-slate-500'
-                          : 'border-teal-600 bg-teal-50 text-teal-700'
-                      }`}
-                      aria-hidden
-                    >
-                      {verified ? (
-                        <RotateCcw className="size-4" />
-                      ) : (
-                        <Check className="size-5" strokeWidth={2.5} />
-                      )}
-                    </span>
-
-                    <span className="min-w-0 flex-1">
-                      <span
-                        className={`block text-[15px] font-semibold leading-snug sm:text-base ${
-                          verified
-                            ? 'text-slate-400 line-through'
-                            : 'text-slate-900'
-                        }`}
-                      >
-                        {item.nom_produit}
-                      </span>
-                      <span
-                        className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs sm:text-sm ${
-                          verified ? 'text-slate-400' : 'text-slate-500'
-                        }`}
-                      >
-                        {showZoneOnRows && item.nom_zone ? (
-                          <>
-                            <span className="font-medium text-teal-800/80">
-                              {item.nom_zone}
-                            </span>
-                            <span aria-hidden>·</span>
-                          </>
-                        ) : null}
-                        <span className="font-mono tracking-tight">
-                          {item.code_gtin}
-                        </span>
-                        <span aria-hidden>·</span>
-                        <span className="font-medium tabular-nums text-slate-700">
-                          {formatExpiryDate(item.date_peremption)}
-                        </span>
-                        {item.quantite > 1 ? (
-                          <>
-                            <span aria-hidden>·</span>
-                            <span>×{item.quantite}</span>
-                          </>
-                        ) : null}
-                      </span>
-                    </span>
+                    <ChevronLeft className="size-3.5" aria-hidden />
+                    Préc.
                   </button>
-                </li>
-              )
-            })}
-          </ul>
+                  <span className="px-1 text-xs tabular-nums text-slate-500">
+                    {pageIndex}/{pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!hasNextPage || loadingList}
+                    onClick={() => setOffset((prev) => prev + PAGE_SIZE)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                    aria-label="Page suivante"
+                  >
+                    Suiv.
+                    <ChevronRight className="size-3.5" aria-hidden />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="border-t border-slate-100 px-3 py-2 text-center text-xs tabular-nums text-slate-400">
+                {listTotal} produit{listTotal === 1 ? '' : 's'}
+              </p>
+            )}
+          </>
         )}
       </section>
     </div>

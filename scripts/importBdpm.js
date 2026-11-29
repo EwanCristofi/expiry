@@ -4,6 +4,9 @@ import {
   decodeBdpmBuffer,
   withUtf8ClientEncoding,
 } from '../server/encoding.js'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
+
+const SCRIPT = 'importBdpm'
 
 // Charger les variables d'environnement (.env.local puis .env)
 dotenv.config({ path: '.env.local' })
@@ -12,7 +15,13 @@ dotenv.config({ path: '.env' })
 const dbUrl = process.env.VITE_NEON_DATABASE_URL || process.env.DATABASE_URL
 
 if (!dbUrl) {
-  console.error('❌ Erreur: DATABASE_URL non trouvée dans .env.local')
+  logCliFailure(
+    new CliSafeError('DATABASE_URL non trouvée dans .env.local', {
+      code: 'MISSING_DATABASE_URL',
+      step: 'config',
+    }),
+    { script: SCRIPT },
+  )
   process.exit(1)
 }
 
@@ -129,6 +138,6 @@ async function importBdpm() {
 }
 
 importBdpm().catch((err) => {
-  console.error("❌ Erreur lors de l'importation :", err)
+  logCliFailure(err, { script: SCRIPT, step: 'import' })
   process.exit(1)
 })

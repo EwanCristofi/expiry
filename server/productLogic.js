@@ -10,9 +10,59 @@ import {
   PARAPHARMA_REF_MONTHLY_QUOTA,
   normalizeParapharmaRefStatus,
 } from './parapharmaRefQuota.js'
+import { requireStrictBoolean } from './strictBoolean.js'
 
 const GTIN_PATTERN = /^(?:\d{8}|\d{12}|\d{13}|\d{14})$/
 const NOM_PRODUIT_MAX_LENGTH = 255
+
+/** F-02 — Limites strictes de l'import groupé de zones. */
+export const BULK_ZONES_MAX_COUNT = 200
+export const ZONE_NAME_MAX_LENGTH = 100
+
+/** F-07 — Pagination de listExpiryChecks (offset borné). */
+export const EXPIRY_CHECKS_DEFAULT_LIMIT = 100
+export const EXPIRY_CHECKS_MAX_LIMIT = 200
+/** Plafond d'offset pour éviter des parcours coûteux côté Neon. */
+export const EXPIRY_CHECKS_MAX_OFFSET = 10_000
+
+export const EXPIRY_CHECKS_OFFSET_TOO_LARGE_MESSAGE =
+  `La pagination est limitée à un décalage de ${EXPIRY_CHECKS_MAX_OFFSET} résultats. Affinez la zone ou le filtre « contrôlés ».`
+
+/**
+ * Normalise limit / offset.
+ * - limit : clamp 1…MAX (défaut 100), jamais illimité.
+ * - offset invalide / négatif → 0.
+ * - offset > MAX → HTTP 400 explicite (jamais de clamp silencieux).
+ * @param {unknown} limit
+ * @param {unknown} offset
+ * @returns {{ limit: number, offset: number }}
+ */
+export function normalizeExpiryChecksPagination(limit, offset) {
+  const rawLimit = Number(limit)
+  const truncatedLimit = Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : NaN
+  const safeLimit =
+    Number.isFinite(truncatedLimit) && truncatedLimit >= 1
+      ? Math.min(truncatedLimit, EXPIRY_CHECKS_MAX_LIMIT)
+      : EXPIRY_CHECKS_DEFAULT_LIMIT
+
+  const rawOffset = Number(offset)
+  const truncatedOffset = Number.isFinite(rawOffset)
+    ? Math.trunc(rawOffset)
+    : NaN
+
+  if (
+    Number.isFinite(truncatedOffset) &&
+    truncatedOffset > EXPIRY_CHECKS_MAX_OFFSET
+  ) {
+    throw publicHttpError(EXPIRY_CHECKS_OFFSET_TOO_LARGE_MESSAGE, 400)
+  }
+
+  const safeOffset = Number.isFinite(truncatedOffset)
+    ? Math.max(truncatedOffset, 0)
+    : 0
+
+  return { limit: safeLimit, offset: safeOffset }
+}
 
 /** @type {typeof withPharmacy} */
 let withPharmacyImpl = withPharmacy
@@ -147,9 +197,42 @@ export async function listZones(pharmacyId) {
   return rows.map(mapZone)
 }
 
+/**
+ * F-05 / F-02 — Nom de zone strict : string uniquement, trim, non vide,
+ * ≤ {@link ZONE_NAME_MAX_LENGTH} caractères. Aucune conversion implicite,
+ * aucune troncature.
+ *
+ * @param {unknown} raw
+ * @param {{
+ *   typeMessage?: string,
+ *   emptyMessage?: string,
+ * }} [options]
+ * @returns {string}
+ */
+export function normalizeZoneName(raw, options = {}) {
+  const typeMessage =
+    options.typeMessage ?? 'Le nom de zone doit être une chaîne de caractères'
+  const emptyMessage =
+    options.emptyMessage ?? 'Le nom de zone est obligatoire'
+
+  if (typeof raw !== 'string') {
+    throw publicHttpError(typeMessage, 400)
+  }
+  const nom = raw.trim()
+  if (!nom) {
+    throw publicHttpError(emptyMessage, 400)
+  }
+  if (nom.length > ZONE_NAME_MAX_LENGTH) {
+    throw publicHttpError(
+      `Le nom de zone ne peut pas dépasser ${ZONE_NAME_MAX_LENGTH} caractères`,
+      400,
+    )
+  }
+  return nom
+}
+
 export async function createZone(pharmacyId, nomZone) {
-  const nom = String(nomZone ?? '').trim()
-  if (!nom) throw publicHttpError('Le nom de zone est obligatoire', 400)
+  const nom = normalizeZoneName(nomZone)
 
   try {
     const [rows] = await withPharmacyImpl(pharmacyId, [
@@ -170,32 +253,55 @@ export async function createZone(pharmacyId, nomZone) {
 }
 
 /**
+ * Extrait le nom brut d'une entrée d'import groupé sans conversion implicite.
+ * @param {unknown} item
+ * @returns {unknown}
+ */
+function extractBulkZoneName(item) {
+  if (typeof item === 'string') {
+    return item
+  }
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+    throw publicHttpError(
+      'Chaque ligne doit contenir un nom_zone valide (chaîne de caractères)',
+      400,
+    )
+  }
+  const record = /** @type {Record<string, unknown>} */ (item)
+  if (Object.hasOwn(record, 'nom_zone')) return record.nom_zone
+  if (Object.hasOwn(record, 'nomZone')) return record.nomZone
+  return undefined
+}
+
+/**
  * Insertion groupée de zones pour une pharmacie.
  * Ignore les doublons (même pharmacy_id + nom_zone).
+ * Refuse tout import dépassant {@link BULK_ZONES_MAX_COUNT} zones ou
+ * {@link ZONE_NAME_MAX_LENGTH} caractères par nom (aucune troncature).
  * @param {string} pharmacyId
- * @param {Array<{ nom_zone?: string, nomZone?: string } | string>} items
+ * @param {unknown} items
  * @returns {Promise<{ zones: Array<{ id: number, nom_zone: string }>, inserted: number, skipped: number }>}
  */
 export async function bulkCreateZones(pharmacyId, items) {
   if (!Array.isArray(items) || items.length === 0) {
     throw publicHttpError('Le tableau de zones est obligatoire', 400)
   }
+  if (items.length > BULK_ZONES_MAX_COUNT) {
+    throw publicHttpError(
+      `L'import est limité à ${BULK_ZONES_MAX_COUNT} zones par requête`,
+      400,
+    )
+  }
 
   const names = []
   const seen = new Set()
 
   for (const item of items) {
-    const raw =
-      typeof item === 'string'
-        ? item
-        : (item?.nom_zone ?? item?.nomZone ?? '')
-    const nom = String(raw).trim()
-    if (!nom) {
-      throw publicHttpError(
-        'Chaque ligne doit contenir un nom_zone non vide',
-        400,
-      )
-    }
+    const nom = normalizeZoneName(extractBulkZoneName(item), {
+      typeMessage:
+        'Chaque ligne doit contenir un nom_zone valide (chaîne de caractères)',
+      emptyMessage: 'Chaque ligne doit contenir un nom_zone non vide',
+    })
     const key = nom.toLocaleLowerCase('fr')
     if (seen.has(key)) continue
     seen.add(key)
@@ -206,6 +312,7 @@ export async function bulkCreateZones(pharmacyId, items) {
     throw publicHttpError('Aucune zone valide à importer', 400)
   }
 
+  // Requête paramétrée : au plus BULK_ZONES_MAX_COUNT noms + 1 pharmacyId.
   const valuesClause = names
     .map((_, index) => `($${index + 1}, $${names.length + 1}::uuid)`)
     .join(', ')
@@ -217,6 +324,7 @@ export async function bulkCreateZones(pharmacyId, items) {
   `
 
   try {
+    // Une seule INSERT dans la transaction withPharmacy → atomique.
     const [rows] = await withPharmacyImpl(pharmacyId, [
       sqlImpl.query(query, [...names, pharmacyId]),
     ])
@@ -236,9 +344,8 @@ export async function bulkCreateZones(pharmacyId, items) {
 }
 
 export async function renameZone(pharmacyId, id, nomZone) {
-  const nom = String(nomZone ?? '').trim()
   if (!id) throw publicHttpError('Identifiant de zone manquant', 400)
-  if (!nom) throw publicHttpError('Le nom de zone est obligatoire', 400)
+  const nom = normalizeZoneName(nomZone)
 
   try {
     const [rows] = await withPharmacyImpl(pharmacyId, [
@@ -268,11 +375,12 @@ export async function renameZone(pharmacyId, id, nomZone) {
  */
 export async function setZoneVerified(pharmacyId, id, isVerified) {
   if (!id) throw publicHttpError('Identifiant de zone manquant', 400)
+  const verified = requireStrictBoolean(isVerified, 'is_verified')
 
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       UPDATE zones_stockage
-      SET is_verified = ${Boolean(isVerified)}
+      SET is_verified = ${verified}
       WHERE id = ${id}
       RETURNING id, nom_zone, is_verified
     `,
@@ -455,13 +563,90 @@ export async function listLaboratoires(pharmacyId) {
     .filter(Boolean)
 }
 
+/**
+ * Agrégats par zone pour un mois de péremption (périmètre pharmacie RLS).
+ * Calculés sur l'ensemble du mois, indépendamment de la pagination.
+ * @param {string} pharmacyId
+ * @param {{ year: number, month: number }} options
+ * @returns {Promise<{
+ *   zones: Array<{ id: number, nom_zone: string, total: number, pending: number }>,
+ *   total: number,
+ *   pending: number,
+ * }>}
+ */
+export async function listExpiryCheckZoneStats(pharmacyId, { year, month }) {
+  if (!year || !month || month < 1 || month > 12) {
+    throw publicHttpError('Mois / année invalides', 400)
+  }
+
+  const [rows] = await withPharmacyImpl(pharmacyId, [
+    sqlImpl`
+      SELECT
+        s.zone_id,
+        z.nom_zone,
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE s.is_verified = FALSE)::int AS pending
+      FROM scans s
+      LEFT JOIN zones_stockage z ON z.id = s.zone_id
+      WHERE EXTRACT(YEAR FROM s.date_peremption) = ${year}
+        AND EXTRACT(MONTH FROM s.date_peremption) = ${month}
+        AND s.zone_id IS NOT NULL
+      GROUP BY s.zone_id, z.nom_zone
+      ORDER BY z.nom_zone ASC NULLS LAST, s.zone_id ASC
+    `,
+  ])
+
+  const zones = rows.map((row) => ({
+    id: Number(row.zone_id),
+    nom_zone: row.nom_zone ?? `Zone ${row.zone_id}`,
+    total: Number(row.total ?? 0),
+    pending: Number(row.pending ?? 0),
+  }))
+
+  return {
+    zones,
+    total: zones.reduce((sum, z) => sum + z.total, 0),
+    pending: zones.reduce((sum, z) => sum + z.pending, 0),
+  }
+}
+
+/**
+ * Liste paginée des contrôles de péremption (pharmacie via RLS uniquement).
+ * @param {string} pharmacyId
+ * @param {{
+ *   year: number,
+ *   month: number,
+ *   zoneId?: number | null,
+ *   status?: string,
+ *   sort?: string,
+ *   limit?: unknown,
+ *   offset?: unknown,
+ * }} options
+ * @returns {Promise<{
+ *   items: Array<object>,
+ *   total: number,
+ *   limit: number,
+ *   offset: number,
+ * }>}
+ */
 export async function listExpiryChecks(
   pharmacyId,
-  { year, month, zoneId = null, status = 'unverified', sort = 'date' },
+  {
+    year,
+    month,
+    zoneId = null,
+    status = 'unverified',
+    sort = 'date',
+    limit = EXPIRY_CHECKS_DEFAULT_LIMIT,
+    offset = 0,
+  },
 ) {
   if (!year || !month || month < 1 || month > 12) {
     throw publicHttpError('Mois / année invalides', 400)
   }
+
+  const { limit: safeLimit, offset: safeOffset } =
+    normalizeExpiryChecksPagination(limit, offset)
 
   const onlyUnverified = status === 'unverified'
   const onlyVerified = status === 'verified'
@@ -469,7 +654,26 @@ export async function listExpiryChecks(
   const zoneFilterId = zoneId ?? 0
   const sortByName = sort === 'name'
 
-  const [rows] = await withPharmacyImpl(pharmacyId, [
+  // COUNT + page dans la même transaction RLS (withPharmacy).
+  const [countRows, rows] = await withPharmacyImpl(pharmacyId, [
+    sqlImpl`
+      SELECT COUNT(*)::int AS total
+      FROM scans s
+      WHERE (
+          ${allZones}::boolean
+          OR s.zone_id = ${zoneFilterId}
+        )
+        AND EXTRACT(YEAR FROM s.date_peremption) = ${year}
+        AND EXTRACT(MONTH FROM s.date_peremption) = ${month}
+        AND (
+          ${onlyUnverified}::boolean IS FALSE
+          OR s.is_verified = FALSE
+        )
+        AND (
+          ${onlyVerified}::boolean IS FALSE
+          OR s.is_verified = TRUE
+        )
+    `,
     sqlImpl`
       SELECT
         s.id,
@@ -502,11 +706,16 @@ export async function listExpiryChecks(
         CASE WHEN ${sortByName}::boolean THEN s.nom_produit END ASC NULLS LAST,
         CASE WHEN ${sortByName}::boolean THEN NULL ELSE s.date_scan END ASC NULLS LAST,
         s.nom_produit ASC,
-        z.nom_zone ASC NULLS LAST
+        z.nom_zone ASC NULLS LAST,
+        s.id ASC
+      LIMIT ${safeLimit}
+      OFFSET ${safeOffset}
     `,
   ])
 
-  return rows.map((row) => ({
+  const total = Number(countRows?.[0]?.total ?? 0)
+
+  const items = rows.map((row) => ({
     id: String(row.id),
     code_gtin: row.code_gtin,
     nom_produit: String(fixMojibake(row.nom_produit) ?? ''),
@@ -522,15 +731,23 @@ export async function listExpiryChecks(
     zone_id: row.zone_id == null ? null : Number(row.zone_id),
     nom_zone: row.nom_zone ?? null,
   }))
+
+  return {
+    items,
+    total,
+    limit: safeLimit,
+    offset: safeOffset,
+  }
 }
 
 export async function setScanVerified(pharmacyId, scanId, isVerified) {
   if (!scanId) throw publicHttpError('Identifiant de scan manquant', 400)
+  const verified = requireStrictBoolean(isVerified, 'is_verified')
 
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       UPDATE scans
-      SET is_verified = ${Boolean(isVerified)}
+      SET is_verified = ${verified}
       WHERE id = ${scanId}::uuid
       RETURNING id, is_verified
     `,
@@ -550,7 +767,7 @@ export async function saveScan(
     datePeremption,
     zoneId,
     typeProduit = 'inconnu',
-    nomManuel = false,
+    nomManuel,
     userId = null,
   },
 ) {
@@ -568,7 +785,11 @@ export async function saveScan(
   }
 
   const date = String(datePeremption).trim()
-  const isManual = Boolean(nomManuel)
+  // F-04 : absent/undefined → false (défaut historique) ; sinon booléen strict.
+  const isManual =
+    nomManuel === undefined
+      ? false
+      : requireStrictBoolean(nomManuel, 'nomManuel')
   const nomForScan = normalizedNom.absent ? undefined : normalizedNom.value
   const shouldInsertParapharmaRef =
     isManual &&

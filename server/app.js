@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { resolveCorsAllowOrigin } from './allowedOrigins.js'
 import {
+  AuthError,
   TOKEN_COOKIE,
   authenticateUser,
   getAuthCookieOptions,
@@ -15,13 +17,18 @@ import {
   signToken,
 } from './auth.js'
 import { buildSessionAuthJson } from './authResponse.js'
+import { jsonBodyLimitMiddleware } from './bodyLimit.js'
 import { isTrustedCookieMutationRequest } from './csrfOrigin.js'
 import {
   GENERIC_HTTP_ERROR_MESSAGE,
   classifyHttpError,
   logHttpError,
 } from './httpError.js'
-import { assertAuthRateLimit } from './rateLimit.js'
+import { assertAuthRateLimit, RateLimitExceededError } from './rateLimit.js'
+import {
+  SECURITY_LOG_EVENTS,
+  logSecurityEvent,
+} from './securityEventLog.js'
 import { resolveSessionToken } from './sessionToken.js'
 import {
   bulkCreateZones,
@@ -30,6 +37,7 @@ import {
   deleteScan,
   deleteZone,
   listExpiryChecks,
+  listExpiryCheckZoneStats,
   listLaboratoires,
   listZones,
   renameZone,
@@ -48,12 +56,26 @@ import {
 } from './team.js'
 import { getAdminDashboard, updatePharmacyStatus } from './admin.js'
 import { isPlatformAdmin } from './platformAdmin.js'
+import {
+  readOptionalStrictBoolean,
+  readRequiredStrictBoolean,
+  requireStrictBoolean,
+} from './strictBoolean.js'
 import { getPharmacyTrial } from './trial.js'
 
 export { isPlatformAdmin } from './platformAdmin.js'
 
 const app = new Hono()
 const isProd = process.env.NODE_ENV === 'production'
+
+/**
+ * F09-03 — Identifiant de requête généré côté serveur uniquement.
+ * Ne lit jamais X-Request-Id client ; n’écrit aucun header de réponse.
+ */
+app.use('*', async (c, next) => {
+  c.set('requestId', randomUUID())
+  await next()
+})
 
 app.use(
   '*',
@@ -63,6 +85,13 @@ app.use(
     credentials: true,
   }),
 )
+
+/**
+ * F-01 : plafond 256 Kio sur la taille réelle des corps HTTP.
+ * Après CORS pour conserver les en-têtes ACAO sur les 413.
+ * Complète `readBodyWithLimit` de l’adaptateur Vercel (body déjà lu avant Hono).
+ */
+app.use('*', jsonBodyLimitMiddleware())
 
 /** Garantit charset=utf-8 sur les réponses JSON (accents médicaments, etc.). */
 app.use('*', async (c, next) => {
@@ -87,6 +116,13 @@ app.use('*', async (c, next) => {
     return next()
   }
   if (!isTrustedCookieMutationRequest(c)) {
+    logSecurityEvent({
+      event: SECURITY_LOG_EVENTS.CSRF_REJECTED,
+      method: c.req.method,
+      path: c.req.path,
+      status: 403,
+      requestId: c.get('requestId'),
+    })
     return jsonError(c, 403, 'Origine non autorisée')
   }
   return next()
@@ -97,6 +133,18 @@ function jsonError(c, status, message) {
 }
 
 /**
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isAuthLoginFailure(err) {
+  return (
+    err instanceof AuthError &&
+    /** @type {{ expose?: boolean }} */ (err).expose === true &&
+    (err.status === 401 || err.status === 403)
+  )
+}
+
+/**
  * Réponse d’erreur classifiée : seul un message explicitement public est renvoyé.
  * @param {import('hono').Context} c
  * @param {unknown} err
@@ -104,10 +152,26 @@ function jsonError(c, status, message) {
  */
 function respondError(c, err, scope) {
   const classified = classifyHttpError(err)
+  const requestId = c.get('requestId')
   logHttpError(scope, err, classified, {
     method: c.req.method,
     path: c.req.path,
+    requestId,
   })
+  if (
+    err instanceof RateLimitExceededError ||
+    (classified.status === 429 &&
+      /** @type {{ name?: string }} */ (err)?.name === 'RateLimitExceededError')
+  ) {
+    logSecurityEvent({
+      event: SECURITY_LOG_EVENTS.RATE_LIMIT_EXCEEDED,
+      method: c.req.method,
+      path: c.req.path,
+      status: 429,
+      surface: 'rate_limit',
+      requestId,
+    })
+  }
   const retryAfter = /** @type {{ retryAfterSec?: unknown }} */ (err)?.retryAfterSec
   if (
     classified.status === 429 &&
@@ -184,6 +248,15 @@ export async function requireAdmin(c, next) {
   const auth = c.get('auth')
   const role = String(auth?.role || '').toLowerCase()
   if (role !== 'admin') {
+    logSecurityEvent({
+      event: SECURITY_LOG_EVENTS.AUTHZ_DENIED,
+      method: c.req.method,
+      path: c.req.path,
+      status: 403,
+      userId: auth?.userId,
+      surface: 'require_admin',
+      requestId: c.get('requestId'),
+    })
     return jsonError(c, 403, 'Accès réservé aux administrateurs')
   }
   await next()
@@ -196,6 +269,15 @@ export async function requireAdmin(c, next) {
 export async function requirePlatformAdmin(c, next) {
   const auth = c.get('auth')
   if (!isPlatformAdmin(auth)) {
+    logSecurityEvent({
+      event: SECURITY_LOG_EVENTS.AUTHZ_DENIED,
+      method: c.req.method,
+      path: c.req.path,
+      status: 403,
+      userId: auth?.userId,
+      surface: 'require_platform_admin',
+      requestId: c.get('requestId'),
+    })
     return jsonError(c, 403, 'Accès réservé à l’administrateur plateforme')
   }
   await next()
@@ -241,6 +323,15 @@ app.post('/api/auth/login', async (c) => {
     const user = await authenticateUser(body?.email, body?.password)
     return await issueAuthResponse(c, user)
   } catch (err) {
+    if (isAuthLoginFailure(err)) {
+      logSecurityEvent({
+        event: SECURITY_LOG_EVENTS.AUTH_LOGIN_FAILED,
+        method: 'POST',
+        path: '/api/auth/login',
+        status: err.status,
+        requestId: c.get('requestId'),
+      })
+    }
     return respondError(c, err, 'api/auth/login')
   }
 })
@@ -325,10 +416,12 @@ app.patch(
   requirePlatformAdmin,
   async (c) => {
     try {
+      const auth = c.get('auth')
       const body = await c.req.json()
       const pharmacy = await updatePharmacyStatus(
         c.req.param('id'),
         body?.status,
+        auth.userId,
       )
       return c.json({ pharmacy })
     } catch (err) {
@@ -405,11 +498,11 @@ app.patch(
       const auth = c.get('auth')
       const id = Number(c.req.param('id'))
       const body = await c.req.json()
-      const zone = await setZoneVerified(
-        auth.pharmacyId,
-        id,
-        body?.is_verified ?? body?.isVerified,
-      )
+      const isVerified = readRequiredStrictBoolean(body, [
+        'is_verified',
+        'isVerified',
+      ])
+      const zone = await setZoneVerified(auth.pharmacyId, id, isVerified)
       return c.json({ zone })
     } catch (err) {
       return respondError(c, err, 'api/zones/verified')
@@ -476,6 +569,26 @@ app.get('/api/laboratoires', requireAuth, requireActiveTrial, async (c) => {
   }
 })
 
+app.get(
+  '/api/expiry-checks/summary',
+  requireAuth,
+  requireActiveTrial,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const year = Number(c.req.query('year'))
+      const month = Number(c.req.query('month'))
+      const summary = await listExpiryCheckZoneStats(auth.pharmacyId, {
+        year,
+        month,
+      })
+      return c.json(summary)
+    } catch (err) {
+      return respondError(c, err, 'api/expiry-checks/summary')
+    }
+  },
+)
+
 app.get('/api/expiry-checks', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
@@ -488,14 +601,19 @@ app.get('/api/expiry-checks', requireAuth, requireActiveTrial, async (c) => {
         : Number(zoneRaw)
     const status = c.req.query('status') || 'unverified'
     const sort = c.req.query('sort') || 'date'
-    const items = await listExpiryChecks(auth.pharmacyId, {
+    const limit = c.req.query('limit')
+    const offset = c.req.query('offset')
+    // pharmacyId uniquement depuis la session — jamais depuis la query.
+    const page = await listExpiryChecks(auth.pharmacyId, {
       year,
       month,
       zoneId: Number.isFinite(zoneId) ? zoneId : null,
       status,
       sort,
+      limit,
+      offset,
     })
-    return c.json({ items })
+    return c.json(page)
   } catch (err) {
     return respondError(c, err, 'api/expiry-checks')
   }
@@ -505,10 +623,14 @@ app.patch('/api/scans/:id/verified', requireAuth, requireActiveTrial, async (c) 
   try {
     const auth = c.get('auth')
     const body = await c.req.json()
+    const isVerified = readRequiredStrictBoolean(body, [
+      'is_verified',
+      'isVerified',
+    ])
     const result = await setScanVerified(
       auth.pharmacyId,
       c.req.param('id'),
-      Boolean(body?.is_verified ?? body?.isVerified),
+      isVerified,
     )
     return c.json(result)
   } catch (err) {
@@ -520,13 +642,18 @@ app.post('/api/scans', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
     const body = await c.req.json()
+    const nomManuelField = readOptionalStrictBoolean(body, [
+      'nomManuel',
+      'nom_manuel',
+    ])
     const scan = await saveScan(auth.pharmacyId, {
       gtin: body?.gtin,
       nomProduit: body?.nomProduit ?? body?.nom_produit,
       datePeremption: body?.datePeremption ?? body?.date_peremption,
       zoneId: body?.zoneId ?? body?.zone_id,
       typeProduit: body?.typeProduit ?? body?.type_produit ?? 'inconnu',
-      nomManuel: Boolean(body?.nomManuel ?? body?.nom_manuel),
+      // Absent → false (comportement historique) ; présent invalide → 400.
+      nomManuel: nomManuelField.present ? nomManuelField.value : false,
       userId: auth.userId,
     })
     return c.json({ ok: true, scan }, 201)
@@ -570,7 +697,7 @@ app.post(
     try {
       const auth = c.get('auth')
       const body = await c.req.json()
-      const result = await createTeamMember(auth.pharmacyId, {
+      const result = await createTeamMember(auth.pharmacyId, auth.userId, {
         email: body?.email,
         nom: body?.nom ?? body?.name,
         role: body?.role,
@@ -599,7 +726,7 @@ app.patch(
         password: body?.password,
       }
       if (Object.prototype.hasOwnProperty.call(body ?? {}, 'is_active')) {
-        patch.is_active = body.is_active
+        patch.is_active = requireStrictBoolean(body.is_active, 'is_active')
       }
       const user = await updateTeamMember(
         auth.pharmacyId,
@@ -632,10 +759,26 @@ app.delete(
 
 app.onError((err, c) => {
   const classified = classifyHttpError(err)
+  const requestId = c.get('requestId')
   logHttpError('api/onError', err, classified, {
     method: c.req.method,
     path: c.req.path,
+    requestId,
   })
+  if (
+    err instanceof RateLimitExceededError ||
+    (classified.status === 429 &&
+      /** @type {{ name?: string }} */ (err)?.name === 'RateLimitExceededError')
+  ) {
+    logSecurityEvent({
+      event: SECURITY_LOG_EVENTS.RATE_LIMIT_EXCEEDED,
+      method: c.req.method,
+      path: c.req.path,
+      status: 429,
+      surface: 'on_error',
+      requestId,
+    })
+  }
   const retryAfter = /** @type {{ retryAfterSec?: unknown }} */ (err)?.retryAfterSec
   if (
     classified.status === 429 &&
@@ -648,10 +791,21 @@ app.onError((err, c) => {
   return jsonError(c, classified.status, classified.message)
 })
 
-/** Route de test uniquement : déclenche `app.onError` sans catch local. */
+/** Routes de test uniquement : onError + corrélation requestId HTTP/sécurité. */
 if (process.env.NODE_ENV === 'test') {
   app.get('/api/__test_on_error', () => {
     throw new Error('relation does not exist')
+  })
+  app.get('/api/__test_request_id_correlation', (c) => {
+    logSecurityEvent({
+      event: SECURITY_LOG_EVENTS.CSRF_REJECTED,
+      method: c.req.method,
+      path: c.req.path,
+      status: 403,
+      requestId: c.get('requestId'),
+      surface: 'test_correlation',
+    })
+    throw new Error('correlation-test-internal')
   })
 }
 

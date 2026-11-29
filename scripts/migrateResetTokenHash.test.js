@@ -233,6 +233,49 @@ describe('runResetTokenHashMigration — garde-fous', () => {
   })
 })
 
+describe('runResetTokenHashMigration — échec SQL sécurisé', () => {
+  it('n’affiche ni message driver ni SQL ; conserve pgCode', async () => {
+    const { CliSafeError, formatCliFailure } = await import('./cliSafeError.js')
+    const cause = new Error(
+      "DETAIL Key (email)=(secret@example.com) api_key=SECRET INSERT INTO users",
+    )
+    cause.name = 'NeonDbError'
+    cause.code = '23505'
+
+    await assert.rejects(
+      () =>
+        runResetTokenHashMigration({
+          env: {
+            DATABASE_URL: 'postgresql://u:p@host.example/db',
+            CONFIRM: CONFIRM_VALUE,
+          },
+          createClient: () => ({
+            query: (s) => s,
+            transaction: async () => {
+              throw cause
+            },
+          }),
+          readSqlFile: () => SAMPLE_SQL,
+          log: () => {},
+          error: () => {
+            throw new Error('error() ne doit pas être appelé')
+          },
+        }),
+      (err) => {
+        assert.ok(err instanceof CliSafeError)
+        const out = formatCliFailure({ script: 'migrateResetTokenHash', err })
+        assert.match(out, /pgCode=23505/)
+        assert.doesNotMatch(out, /secret@example\.com/)
+        assert.doesNotMatch(out, /api_key=SECRET/)
+        assert.doesNotMatch(out, /INSERT INTO/)
+        assert.doesNotMatch(out, /UPDATE/)
+        assert.doesNotMatch(out, /COMMENT/)
+        return true
+      },
+    )
+  })
+})
+
 describe('splitSqlStatements', () => {
   it('ignore les commentaires et découpe les instructions', () => {
     const stmts = splitSqlStatements(SAMPLE_SQL)

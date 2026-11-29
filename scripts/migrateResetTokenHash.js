@@ -3,9 +3,11 @@ import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
 
 export const CONFIRM_VALUE = 'RESET_TOKEN_HASH'
 export const REQUIRED_CONFIRM_ENV = 'CONFIRM'
+const SCRIPT = 'migrateResetTokenHash'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_SQL_FILE = path.join(
@@ -22,8 +24,9 @@ export const DEFAULT_SQL_FILE = path.join(
 export function requireDatabaseUrl(env = process.env) {
   const raw = env.DATABASE_URL
   if (raw == null || String(raw).trim() === '') {
-    throw new Error(
+    throw new CliSafeError(
       'DATABASE_URL manquante. Définissez-la (jamais via une variable VITE_*).',
+      { code: 'MISSING_DATABASE_URL', step: 'config' },
     )
   }
   return String(raw).trim()
@@ -39,15 +42,17 @@ export function parseDatabaseTarget(databaseUrl) {
   try {
     parsed = new URL(String(databaseUrl ?? '').trim())
   } catch {
-    throw new Error(
+    throw new CliSafeError(
       'DATABASE_URL malformée : URL PostgreSQL absolue attendue (postgresql://…).',
+      { code: 'INVALID_DATABASE_URL', step: 'config' },
     )
   }
 
   const protocol = parsed.protocol.toLowerCase()
   if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
-    throw new Error(
+    throw new CliSafeError(
       'DATABASE_URL malformée : protocole postgres/postgresql attendu.',
+      { code: 'INVALID_DATABASE_URL', step: 'config' },
     )
   }
 
@@ -58,8 +63,9 @@ export function parseDatabaseTarget(databaseUrl) {
     .trim()
 
   if (!hostname || !database) {
-    throw new Error(
+    throw new CliSafeError(
       'DATABASE_URL malformée : hostname et nom de base obligatoires.',
+      { code: 'INVALID_DATABASE_URL', step: 'config' },
     )
   }
 
@@ -72,8 +78,9 @@ export function parseDatabaseTarget(databaseUrl) {
 export function requireMigrationConfirm(env = process.env) {
   const value = env[REQUIRED_CONFIRM_ENV]
   if (value !== CONFIRM_VALUE) {
-    throw new Error(
+    throw new CliSafeError(
       `Confirmation refusée : définissez ${REQUIRED_CONFIRM_ENV}=${CONFIRM_VALUE} pour exécuter cette migration. Aucune requête SQL n’a été envoyée.`,
+      { code: 'CONFIRM_REQUIRED', step: 'confirm' },
     )
   }
 }
@@ -116,7 +123,6 @@ export function splitSqlStatements(raw) {
 export async function runResetTokenHashMigration(options = {}) {
   const env = options.env ?? process.env
   const log = options.log ?? console.log
-  const error = options.error ?? console.error
   const sqlFile = options.sqlFile ?? DEFAULT_SQL_FILE
   const readSqlFile = options.readSqlFile ?? ((p) => fs.readFileSync(p, 'utf8'))
 
@@ -137,7 +143,10 @@ export async function runResetTokenHashMigration(options = {}) {
   const raw = readSqlFile(sqlFile)
   const statements = splitSqlStatements(raw)
   if (statements.length === 0) {
-    throw new Error('Fichier SQL de migration vide ou sans instruction exécutable')
+    throw new CliSafeError(
+      'Fichier SQL de migration vide ou sans instruction exécutable',
+      { code: 'EMPTY_SQL', step: 'sql-file' },
+    )
   }
 
   const createClient =
@@ -149,10 +158,14 @@ export async function runResetTokenHashMigration(options = {}) {
   try {
     await sql.transaction(statements.map((statement) => sql.query(statement)))
   } catch (err) {
-    const message = err?.message || String(err)
-    error('❌ Migration échouée (transaction annulée si supportée par Neon HTTP):')
-    error(`   ${message}`)
-    throw new Error(`Migration reset_token_hash échouée : ${message}`)
+    throw new CliSafeError(
+      'Migration échouée (transaction annulée si supportée par Neon HTTP)',
+      {
+        code: 'MIGRATION_TRANSACTION_FAILED',
+        step: 'transaction',
+        cause: err,
+      },
+    )
   }
 
   log('✓ UPDATE + COMMENT exécutés dans une transaction Neon HTTP')
@@ -170,7 +183,7 @@ async function main() {
   try {
     await runResetTokenHashMigration()
   } catch (err) {
-    console.error(`❌ ${err?.message || err}`)
+    logCliFailure(err, { script: SCRIPT })
     process.exit(1)
   }
 }

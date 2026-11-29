@@ -3,13 +3,22 @@ import path from 'node:path'
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
 import iconv from 'iconv-lite'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
+
+const SCRIPT = 'importZones'
 
 dotenv.config({ path: '.env.local' })
 dotenv.config({ path: '.env' })
 
 const dbUrl = process.env.VITE_NEON_DATABASE_URL || process.env.DATABASE_URL
 if (!dbUrl) {
-  console.error('❌ Erreur: VITE_NEON_DATABASE_URL non trouvée')
+  logCliFailure(
+    new CliSafeError('VITE_NEON_DATABASE_URL non trouvée', {
+      code: 'MISSING_DATABASE_URL',
+      step: 'config',
+    }),
+    { script: SCRIPT },
+  )
   process.exit(1)
 }
 
@@ -82,7 +91,13 @@ function parseZones(fileContent) {
 
 async function importZones() {
   if (!fs.existsSync(CSV_FILE_PATH)) {
-    console.error(`❌ Fichier introuvable : ${CSV_FILE_PATH}`)
+    logCliFailure(
+      new CliSafeError('Fichier zones introuvable (zone_geographique.csv)', {
+        code: 'MISSING_INPUT_FILE',
+        step: 'config',
+      }),
+      { script: SCRIPT },
+    )
     process.exit(1)
   }
 
@@ -132,6 +147,6 @@ async function importZones() {
 }
 
 importZones().catch((err) => {
-  console.error('❌ Erreur :', err)
+  logCliFailure(err, { script: SCRIPT, step: 'import' })
   process.exit(1)
 })

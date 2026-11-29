@@ -3,13 +3,22 @@ import path from 'node:path'
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
 import { withUtf8ClientEncoding } from '../server/encoding.js'
+import { CliSafeError, logCliFailure } from './cliSafeError.js'
+
+const SCRIPT = 'importParapharma'
 
 dotenv.config({ path: '.env.local' })
 dotenv.config({ path: '.env' })
 
 const dbUrl = process.env.VITE_NEON_DATABASE_URL || process.env.DATABASE_URL
 if (!dbUrl) {
-  console.error('❌ Erreur: DATABASE_URL non trouvée')
+  logCliFailure(
+    new CliSafeError('DATABASE_URL non trouvée', {
+      code: 'MISSING_DATABASE_URL',
+      step: 'config',
+    }),
+    { script: SCRIPT },
+  )
   process.exit(1)
 }
 
@@ -19,7 +28,13 @@ const CSV_FILE_PATH = path.join(process.cwd(), 'mon_catalogue_parapharma.csv')
 
 async function importCustomParapharma() {
   if (!fs.existsSync(CSV_FILE_PATH)) {
-    console.error(`❌ Fichier introuvable : ${CSV_FILE_PATH}`)
+    logCliFailure(
+      new CliSafeError('Fichier catalogue introuvable (mon_catalogue_parapharma.csv)', {
+        code: 'MISSING_INPUT_FILE',
+        step: 'config',
+      }),
+      { script: SCRIPT },
+    )
     process.exit(1)
   }
 
@@ -81,7 +96,7 @@ async function importCustomParapharma() {
   console.log('🎉 Importation de votre catalogue officinal terminée avec succès !')
 }
 
-importCustomParapharma().catch(err => {
-  console.error('❌ Erreur :', err)
+importCustomParapharma().catch((err) => {
+  logCliFailure(err, { script: SCRIPT, step: 'import' })
   process.exit(1)
 })

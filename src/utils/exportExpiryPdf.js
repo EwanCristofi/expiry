@@ -2,6 +2,14 @@ import { jsPDF } from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { listExpiryChecks } from '../services/productService.js'
 
+/** Plafond d'export PDF — jamais un PDF tronqué en silence. */
+export const EXPIRY_PDF_MAX_ITEMS = 5_000
+/** Taille de page pour le parcours d'export (≤ max API 200). */
+export const EXPIRY_PDF_PAGE_SIZE = 200
+
+export const EXPIRY_PDF_TOO_LARGE_MESSAGE =
+  `L'export dépasse la limite de ${EXPIRY_PDF_MAX_ITEMS} références. Affinez l'horizon ou excluez les produits déjà contrôlés.`
+
 const MONTH_LABELS = [
   'Janvier',
   'Février',
@@ -101,22 +109,94 @@ function formatFileDate(date = new Date()) {
   return `${y}-${m}-${d}`
 }
 
+function throwPdfTooLarge() {
+  const err = new Error(EXPIRY_PDF_TOO_LARGE_MESSAGE)
+  err.code = 'EXPIRY_PDF_TOO_LARGE'
+  throw err
+}
+
 /**
- * Charge les scans pour les mois demandés, filtre et trie.
+ * Charge toutes les pages d'un mois (pagination serveur).
+ * Refuse dès que le total du mois ferait dépasser le plafond d'export.
+ * @param {{
+ *   year: number,
+ *   month: number,
+ *   status: string,
+ *   maxItems: number,
+ *   collectedSoFar: number,
+ * }} options
+ */
+async function fetchAllExpiryChecksForMonth({
+  year,
+  month,
+  status,
+  maxItems,
+  collectedSoFar,
+}) {
+  if (collectedSoFar >= maxItems) throwPdfTooLarge()
+
+  /** @type {Array<object>} */
+  const items = []
+  let offset = 0
+  let total = null
+
+  while (total == null || offset < total) {
+    const page = await listExpiryChecks({
+      year,
+      month,
+      zoneId: null,
+      status,
+      sort: 'date',
+      limit: EXPIRY_PDF_PAGE_SIZE,
+      offset,
+    })
+
+    if (total == null) {
+      total = Number(page.total ?? 0)
+      if (collectedSoFar + total > maxItems) throwPdfTooLarge()
+      if (total === 0) return items
+    }
+
+    const batch = page.items ?? []
+    if (batch.length === 0) break
+
+    items.push(...batch)
+    offset += batch.length
+    if (offset >= total) break
+  }
+
+  return items
+}
+
+/**
+ * Charge les scans pour les mois demandés (toutes les pages), filtre et trie.
+ * Refuse explicitement un export trop volumineux (jamais de PDF incomplet).
  * @param {{
  *   months: Array<{ year: number, month: number }>,
  *   excludeVerified: boolean,
+ *   maxItems?: number,
  * }} options
  */
-export async function fetchExportItems({ months, excludeVerified }) {
+export async function fetchExportItems({
+  months,
+  excludeVerified,
+  maxItems = EXPIRY_PDF_MAX_ITEMS,
+}) {
   const status = excludeVerified ? 'unverified' : 'all'
-  const batches = await Promise.all(
-    months.map(({ year, month }) =>
-      listExpiryChecks({ year, month, zoneId: null, status, sort: 'date' }),
-    ),
-  )
+  /** @type {Array<object>} */
+  const items = []
 
-  const items = batches.flat()
+  for (const { year, month } of months) {
+    const batch = await fetchAllExpiryChecksForMonth({
+      year,
+      month,
+      status,
+      maxItems,
+      collectedSoFar: items.length,
+    })
+    items.push(...batch)
+  }
+
   items.sort((a, b) => {
     const byDate = String(a.date_peremption).localeCompare(
       String(b.date_peremption),

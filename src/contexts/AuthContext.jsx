@@ -6,13 +6,13 @@ import {
   useMemo,
   useState,
 } from 'react'
-import { clearLegacyAuthToken } from '../services/api.js'
 import {
   fetchMe,
   login as loginRequest,
   logout as logoutRequest,
   register as registerRequest,
 } from '../services/authService.js'
+import { performAuthBoot } from './authBoot.js'
 
 const AuthContext = createContext(null)
 
@@ -24,17 +24,11 @@ export function AuthProvider({ children }) {
     let cancelled = false
 
     async function boot() {
-      clearLegacyAuthToken()
       try {
         // Session via cookie HttpOnly uniquement (credentials: include).
-        const profile = await fetchMe()
+        // F09-04 : journalisation minimale (pas d’objet Error) dans performAuthBoot.
+        const { user: profile } = await performAuthBoot()
         if (!cancelled) setUser(profile)
-      } catch (err) {
-        if (!cancelled) setUser(null)
-        // 401 = pas de session ; autres erreurs → utilisateur déconnecté sans boucle.
-        if (err?.status && err.status !== 401) {
-          console.error('[auth/boot]', err)
-        }
       } finally {
         if (!cancelled) setLoading(false)
       }

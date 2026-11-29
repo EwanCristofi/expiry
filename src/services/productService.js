@@ -131,7 +131,30 @@ export async function listLaboratoires(options = {}) {
 }
 
 /**
- * Liste les scans à contrôler pour un mois / une zone.
+ * Agrégats par zone pour un mois de péremption (totaux complets du mois).
+ * @param {{ year: number, month: number }} options
+ * @returns {Promise<{
+ *   zones: Array<{ id: number, nom_zone: string, total: number, pending: number }>,
+ *   total: number,
+ *   pending: number,
+ * }>}
+ */
+export async function listExpiryCheckSummary({ year, month }) {
+  const params = new URLSearchParams({
+    year: String(year),
+    month: String(month),
+  })
+  return apiFetch(`/api/expiry-checks/summary?${params}`)
+}
+
+/**
+ * Liste paginée des scans à contrôler pour un mois / une zone.
+ * @returns {Promise<{
+ *   items: Array<object>,
+ *   total: number,
+ *   limit: number,
+ *   offset: number,
+ * }>}
  */
 export async function listExpiryChecks({
   year,
@@ -139,17 +162,26 @@ export async function listExpiryChecks({
   zoneId = null,
   status = 'unverified',
   sort = 'date',
+  limit = 100,
+  offset = 0,
 }) {
   const params = new URLSearchParams({
     year: String(year),
     month: String(month),
     status,
     sort,
+    limit: String(limit),
+    offset: String(offset),
   })
   if (zoneId != null) params.set('zoneId', String(zoneId))
 
   const data = await apiFetch(`/api/expiry-checks?${params}`)
-  return data.items ?? []
+  return {
+    items: data.items ?? [],
+    total: Number(data.total ?? 0),
+    limit: Number(data.limit ?? limit),
+    offset: Number(data.offset ?? offset),
+  }
 }
 
 /**

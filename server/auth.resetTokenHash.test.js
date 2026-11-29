@@ -77,6 +77,14 @@ function createMemoryPasswordResetStore(seedUsers = []) {
       user.reset_token = tokenHash
       user.reset_token_expires = expiresAt
     },
+    async clearResetTokenHashIfMatch(userId, tokenHash) {
+      const user = users.get(String(userId))
+      if (!user) return false
+      if (user.reset_token !== tokenHash) return false
+      user.reset_token = null
+      user.reset_token_expires = null
+      return true
+    },
     async findUserByResetTokenHash(tokenHash) {
       for (const user of users.values()) {
         if (user.reset_token === tokenHash) {
@@ -88,13 +96,24 @@ function createMemoryPasswordResetStore(seedUsers = []) {
       }
       return null
     },
-    async consumeResetToken(userId, passwordHash) {
+    /**
+     * Section critique synchrone (équivalent atomique PostgreSQL WHERE + RETURNING).
+     * Un await préalable permet l’entrelacement concurrent avant le CAS.
+     */
+    async consumeResetToken(userId, passwordHash, tokenHash, nowMs) {
+      await Promise.resolve()
       const user = users.get(String(userId))
-      if (!user) throw new Error('user missing')
+      if (!user) return false
+      if (user.reset_token !== tokenHash) return false
+      const expiresAt = user.reset_token_expires
+        ? new Date(user.reset_token_expires).getTime()
+        : 0
+      if (!expiresAt || expiresAt <= nowMs) return false
       user.password_hash = passwordHash
       user.reset_token = null
       user.reset_token_expires = null
       user.session_version = (user.session_version ?? 0) + 1
+      return true
     },
   }
 }
@@ -261,7 +280,7 @@ describe('resetPasswordWithToken — validation via empreinte', () => {
     }
   })
 
-  it('contrat source Neon : consumeResetToken incrémente session_version dans le même UPDATE', async () => {
+  it('contrat source Neon : consumeResetToken atomique (hash + expires + session_version + RETURNING)', async () => {
     const { readFileSync } = await import('node:fs')
     const { dirname, join } = await import('node:path')
     const { fileURLToPath } = await import('node:url')
@@ -271,8 +290,14 @@ describe('resetPasswordWithToken — validation via empreinte', () => {
     )
     assert.match(
       src,
-      /password_hash\s*=\s*\$\{passwordHash\}[\s\S]*?session_version\s*=\s*session_version\s*\+\s*1[\s\S]*?reset_token\s*=\s*NULL|password_hash\s*=\s*\$\{passwordHash\},[\s\S]*?session_version\s*=\s*session_version\s*\+\s*1/,
+      /password_hash\s*=\s*\$\{passwordHash\}[\s\S]*?session_version\s*=\s*session_version\s*\+\s*1/,
     )
+    assert.match(src, /AND reset_token = \$\{tokenHash\}/)
+    assert.match(
+      src,
+      /AND reset_token_expires > \$\{nowIso\}::timestamptz/,
+    )
+    assert.match(src, /RETURNING id/)
   })
 
   it('refuse un token incorrect', async () => {

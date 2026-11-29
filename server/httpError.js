@@ -44,6 +44,22 @@ function pickSqlState(value) {
   return undefined
 }
 
+/** UUID (crypto.randomUUID) — charset + forme stricts, max 128. */
+const REQUEST_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Request ID sûr pour les logs (jamais d’entrée client arbitraire).
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+export function sanitizeRequestId(value) {
+  if (typeof value !== 'string') return undefined
+  if (value.length === 0 || value.length > 128) return undefined
+  if (!REQUEST_ID_RE.test(value)) return undefined
+  return value.toLowerCase()
+}
+
 /**
  * Métadonnées de log sûres (jamais de message, stack, detail, PII).
  * @param {unknown} err
@@ -62,15 +78,18 @@ export function buildSafeErrorLogMeta(err, classified, request = {}) {
       ? /** @type {{ name?: string, code?: unknown }} */ (e.cause)
       : null
 
-  return {
+  /** @type {Record<string, unknown>} */
+  const meta = {
     method: request.method || undefined,
     path: request.path || undefined,
-    requestId: request.requestId || undefined,
     status: classified.status,
     name: e?.name || undefined,
     type: e?.constructor?.name || typeof err,
     pgCode: pickSqlState(e) ?? pickSqlState(cause) ?? undefined,
   }
+  const requestId = sanitizeRequestId(request.requestId)
+  if (requestId) meta.requestId = requestId
+  return meta
 }
 
 /**

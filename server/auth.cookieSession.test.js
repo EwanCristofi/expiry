@@ -627,9 +627,16 @@ describe('Frontend cookie-only (contrats source)', () => {
       join(__dirname, '../src/contexts/AuthContext.jsx'),
       'utf8',
     )
+    const bootSrc = readFileSync(
+      join(__dirname, '../src/contexts/authBoot.js'),
+      'utf8',
+    )
     assert.doesNotMatch(src, /getStoredToken/)
+    assert.match(src, /performAuthBoot/)
     assert.match(src, /fetchMe\(\)/)
-    assert.match(src, /clearLegacyAuthToken/)
+    // F09-04 : purge legacy déléguée à authBoot (toujours au boot).
+    assert.match(bootSrc, /clearLegacyAuthToken/)
+    assert.match(bootSrc, /fetchMe/)
   })
 
   it('ne purge que expiry.authToken (pas activeZone / son)', () => {
