@@ -1,0 +1,333 @@
+/**
+ * Client Google Drive mockable pour la rétention des backups (Audit 11-E — étape B).
+ * Aucun appel réseau à l'import. Les appels HTTP passent par fetch injecté.
+ *
+ * Suppression définitive interdite : seul PATCH `{ trashed: true }` est exposé.
+ */
+
+export const DRIVE_FILES_URL = 'https://www.googleapis.com/drive/v3/files'
+export const DEFAULT_PAGE_SIZE = 100
+
+/**
+ * @typedef {{ id: string, name: string, parents?: string[], trashed?: boolean, createdTime?: string }} DriveFile
+ * @typedef {{
+ *   ok: true,
+ *   files: DriveFile[],
+ * } | {
+ *   ok: false,
+ *   error: string,
+ *   incomplete?: boolean,
+ *   status?: number,
+ * }} ListDriveFilesResult
+ * @typedef {{
+ *   ok: true,
+ *   fileId: string,
+ * } | {
+ *   ok: false,
+ *   error: string,
+ *   status?: number,
+ * }} TrashDriveFileResult
+ */
+
+/**
+ * Valide un folderId avant insertion dans une requête Drive.
+ * @param {unknown} folderId
+ * @returns {folderId is string}
+ */
+export function isValidFolderId(folderId) {
+  return (
+    typeof folderId === 'string' &&
+    folderId.length > 0 &&
+    !folderId.includes('\0')
+  )
+}
+
+/**
+ * Échappe une valeur pour un littéral entre apostrophes du langage de
+ * requête Google Drive (search files).
+ * Règle API : `\` → `\\`, `'` → `\'` (antislash d'abord).
+ * @param {string} value
+ * @returns {string}
+ */
+export function escapeDriveQueryLiteral(value) {
+  if (!isValidFolderId(value)) {
+    throw new TypeError('escapeDriveQueryLiteral: valeur invalide')
+  }
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+}
+
+/**
+ * Construit le filtre `q` (littéral folderId échappé + trashed=false).
+ * @param {string} folderId
+ * @returns {string}
+ */
+export function buildFolderFilesQuery(folderId) {
+  if (!isValidFolderId(folderId)) {
+    throw new TypeError('buildFolderFilesQuery: folderId invalide')
+  }
+  const literal = escapeDriveQueryLiteral(folderId)
+  return `'${literal}' in parents and trashed=false`
+}
+
+/**
+ * Construit l'URL list Drive v3 (pageSize=100, champs minimaux).
+ * @param {{ folderId: string, pageToken?: string|null, pageSize?: number }} params
+ */
+export function buildListFilesUrl({ folderId, pageToken = null, pageSize = DEFAULT_PAGE_SIZE }) {
+  const q = buildFolderFilesQuery(folderId)
+  const url = new URL(DRIVE_FILES_URL)
+  url.searchParams.set('q', q)
+  url.searchParams.set('pageSize', String(pageSize))
+  url.searchParams.set(
+    'fields',
+    'nextPageToken,files(id,name,parents,trashed,createdTime)',
+  )
+  url.searchParams.set('spaces', 'drive')
+  if (pageToken) {
+    url.searchParams.set('pageToken', pageToken)
+  }
+  return url.toString()
+}
+
+/**
+ * @param {string} fileId
+ */
+export function buildFileUrl(fileId) {
+  return `${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}`
+}
+
+/**
+ * fetchPage par défaut (réel). Les tests injectent toujours un mock.
+ * @param {string} url
+ * @param {RequestInit} init
+ */
+async function defaultFetchPage(url, init) {
+  return fetch(url, init)
+}
+
+/**
+ * Liste tous les fichiers d'un dossier Drive, pagination complète obligatoire.
+ *
+ * @param {{
+ *   token: string,
+ *   folderId: string,
+ *   fetchPage?: (url: string, init: RequestInit) => Promise<Response>,
+ *   pageSize?: number,
+ * }} options
+ * @returns {Promise<ListDriveFilesResult>}
+ */
+export async function listAllDriveFiles({
+  token,
+  folderId,
+  fetchPage = defaultFetchPage,
+  pageSize = DEFAULT_PAGE_SIZE,
+}) {
+  if (typeof token !== 'string' || token.length === 0) {
+    return { ok: false, error: 'token manquant' }
+  }
+  if (!isValidFolderId(folderId)) {
+    return { ok: false, error: 'folderId invalide' }
+  }
+  if (typeof fetchPage !== 'function') {
+    return { ok: false, error: 'fetchPage invalide' }
+  }
+
+  /** @type {DriveFile[]} */
+  const collected = []
+  /** @type {Set<string>} */
+  const seenPageTokens = new Set()
+  let pageToken = null
+  let pageCount = 0
+
+  for (;;) {
+    pageCount += 1
+    if (pageCount > 10_000) {
+      return {
+        ok: false,
+        error: 'pagination trop longue',
+        incomplete: true,
+      }
+    }
+
+    let url
+    try {
+      url = buildListFilesUrl({ folderId, pageToken, pageSize })
+    } catch {
+      return { ok: false, error: 'folderId invalide', incomplete: true }
+    }
+    let response
+    try {
+      response = await fetchPage(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+      })
+    } catch {
+      return {
+        ok: false,
+        error: 'erreur réseau',
+        incomplete: true,
+      }
+    }
+
+    if (!response || typeof response.status !== 'number') {
+      return {
+        ok: false,
+        error: 'réponse HTTP invalide',
+        incomplete: true,
+      }
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        error: `HTTP ${response.status}`,
+        status: response.status,
+        incomplete: true,
+      }
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      return {
+        ok: false,
+        error: `HTTP ${response.status}`,
+        status: response.status,
+        incomplete: true,
+      }
+    }
+
+    let body
+    try {
+      body = await response.json()
+    } catch {
+      return {
+        ok: false,
+        error: 'JSON invalide',
+        incomplete: true,
+        status: response.status,
+      }
+    }
+
+    if (body == null || typeof body !== 'object' || !Array.isArray(body.files)) {
+      return {
+        ok: false,
+        error: 'réponse sans tableau files',
+        incomplete: true,
+        status: response.status,
+      }
+    }
+
+    for (const raw of body.files) {
+      if (raw == null || typeof raw !== 'object') continue
+      if (raw.trashed === true) continue
+      const parents = Array.isArray(raw.parents) ? raw.parents : []
+      if (!parents.includes(folderId)) continue
+      if (typeof raw.id !== 'string' || raw.id.length === 0) continue
+      if (typeof raw.name !== 'string') continue
+      collected.push({
+        id: raw.id,
+        name: raw.name,
+        parents: [...parents],
+        trashed: false,
+        ...(typeof raw.createdTime === 'string'
+          ? { createdTime: raw.createdTime }
+          : {}),
+      })
+    }
+
+    const next = body.nextPageToken
+    if (next == null || next === '') {
+      return { ok: true, files: collected }
+    }
+
+    if (typeof next !== 'string') {
+      return {
+        ok: false,
+        error: 'nextPageToken invalide',
+        incomplete: true,
+      }
+    }
+
+    if (seenPageTokens.has(next)) {
+      return {
+        ok: false,
+        error: 'token de pagination répété',
+        incomplete: true,
+      }
+    }
+    seenPageTokens.add(next)
+    // Aussi détecter si le token renvoyé est identique à celui qu'on vient d'envoyer
+    if (pageToken !== null && next === pageToken) {
+      return {
+        ok: false,
+        error: 'token de pagination répété',
+        incomplete: true,
+      }
+    }
+    pageToken = next
+  }
+}
+
+/**
+ * Met un fichier à la corbeille (PATCH uniquement — jamais DELETE).
+ *
+ * @param {{
+ *   token: string,
+ *   fileId: string,
+ *   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>,
+ * }} options
+ * @returns {Promise<TrashDriveFileResult>}
+ */
+export async function trashDriveFile({
+  token,
+  fileId,
+  fetchImpl = defaultFetchPage,
+}) {
+  if (typeof token !== 'string' || token.length === 0) {
+    return { ok: false, error: 'token manquant' }
+  }
+  if (typeof fileId !== 'string' || fileId.length === 0) {
+    return { ok: false, error: 'fileId manquant' }
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, error: 'fetchImpl invalide' }
+  }
+
+  const url = buildFileUrl(fileId)
+  const init = {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ trashed: true }),
+  }
+
+  if (String(init.method).toUpperCase() === 'DELETE') {
+    return { ok: false, error: 'DELETE interdit' }
+  }
+
+  let response
+  try {
+    response = await fetchImpl(url, init)
+  } catch {
+    return { ok: false, error: 'erreur réseau' }
+  }
+
+  if (!response || typeof response.status !== 'number') {
+    return { ok: false, error: 'réponse HTTP invalide' }
+  }
+
+  if (response.status < 200 || response.status >= 300) {
+    return {
+      ok: false,
+      error: `HTTP ${response.status}`,
+      status: response.status,
+    }
+  }
+
+  return { ok: true, fileId }
+}
