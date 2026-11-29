@@ -1,15 +1,24 @@
 /**
- * Client Google Drive mockable pour la rétention des backups (Audit 11-E — étape B).
+ * Client Google Drive mockable pour la rétention des backups (Audit 11-E — étape B / F-01).
  * Aucun appel réseau à l'import. Les appels HTTP passent par fetch injecté.
  *
  * Suppression définitive interdite : seul PATCH `{ trashed: true }` est exposé.
+ * getDriveFile / trashDriveFile restent des primitives clientes (aucun orchestrateur apply).
  */
 
 export const DRIVE_FILES_URL = 'https://www.googleapis.com/drive/v3/files'
 export const DEFAULT_PAGE_SIZE = 100
+export const GET_FILE_FIELDS = 'id,name,parents,trashed'
+export const TRASH_FILE_FIELDS = 'id,trashed'
 
 /**
  * @typedef {{ id: string, name: string, parents?: string[], trashed?: boolean, createdTime?: string }} DriveFile
+ * @typedef {{
+ *   id: string,
+ *   name: string,
+ *   parents: string[],
+ *   trashed: boolean,
+ * }} DriveFileMetadata
  * @typedef {{
  *   ok: true,
  *   files: DriveFile[],
@@ -19,6 +28,14 @@ export const DEFAULT_PAGE_SIZE = 100
  *   incomplete?: boolean,
  *   status?: number,
  * }} ListDriveFilesResult
+ * @typedef {{
+ *   ok: true,
+ *   file: DriveFileMetadata,
+ * } | {
+ *   ok: false,
+ *   error: string,
+ *   status?: number,
+ * }} GetDriveFileResult
  * @typedef {{
  *   ok: true,
  *   fileId: string,
@@ -94,6 +111,53 @@ export function buildListFilesUrl({ folderId, pageToken = null, pageSize = DEFAU
  */
 export function buildFileUrl(fileId) {
   return `${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}`
+}
+
+/**
+ * URL GET métadonnées d'un fichier (champs minimaux pour la rétention).
+ * @param {string} fileId
+ */
+export function buildGetFileUrl(fileId) {
+  if (!isValidFileId(fileId)) {
+    throw new TypeError('buildGetFileUrl: fileId invalide')
+  }
+  const url = new URL(buildFileUrl(fileId))
+  url.searchParams.set('fields', GET_FILE_FIELDS)
+  return url.toString()
+}
+
+/**
+ * URL PATCH corbeille (champs de confirmation uniquement).
+ * @param {string} fileId
+ */
+export function buildTrashFileUrl(fileId) {
+  if (!isValidFileId(fileId)) {
+    throw new TypeError('buildTrashFileUrl: fileId invalide')
+  }
+  const url = new URL(buildFileUrl(fileId))
+  url.searchParams.set('fields', TRASH_FILE_FIELDS)
+  return url.toString()
+}
+
+/**
+ * @param {unknown} fileId
+ * @returns {fileId is string}
+ */
+export function isValidFileId(fileId) {
+  return (
+    typeof fileId === 'string' &&
+    fileId.length > 0 &&
+    !fileId.includes('\0')
+  )
+}
+
+/**
+ * Token Bearer non vide (refuse espaces seuls).
+ * @param {unknown} token
+ * @returns {token is string}
+ */
+export function isValidAccessToken(token) {
+  return typeof token === 'string' && token.trim().length > 0
 }
 
 /**
@@ -271,7 +335,96 @@ export async function listAllDriveFiles({
 }
 
 /**
+ * Relit les métadonnées d'un fichier Drive (GET uniquement).
+ * N'accepte que des champs validés ; aucun champ absent n'est inventé.
+ *
+ * @param {{
+ *   token: string,
+ *   fileId: string,
+ *   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>,
+ * }} options
+ * @returns {Promise<GetDriveFileResult>}
+ */
+export async function getDriveFile({
+  token,
+  fileId,
+  fetchImpl = defaultFetchPage,
+}) {
+  if (!isValidAccessToken(token)) {
+    return { ok: false, error: 'token manquant' }
+  }
+  if (!isValidFileId(fileId)) {
+    return {
+      ok: false,
+      error:
+        typeof fileId === 'string' && fileId.length === 0
+          ? 'fileId manquant'
+          : 'fileId invalide',
+    }
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { ok: false, error: 'fetchImpl invalide' }
+  }
+
+  let url
+  try {
+    url = buildGetFileUrl(fileId)
+  } catch {
+    return { ok: false, error: 'fileId invalide' }
+  }
+
+  let response
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    })
+  } catch {
+    return { ok: false, error: 'erreur réseau' }
+  }
+
+  if (!response || typeof response.status !== 'number') {
+    return { ok: false, error: 'réponse HTTP invalide' }
+  }
+
+  if (response.status < 200 || response.status >= 300) {
+    return {
+      ok: false,
+      error: `HTTP ${response.status}`,
+      status: response.status,
+    }
+  }
+
+  let body
+  try {
+    body = await response.json()
+  } catch {
+    return {
+      ok: false,
+      error: 'JSON invalide',
+      status: response.status,
+    }
+  }
+
+  const parsed = parseDriveFileMetadata(body, fileId)
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      error: parsed.error,
+      status: response.status,
+    }
+  }
+
+  return { ok: true, file: parsed.file }
+}
+
+/**
  * Met un fichier à la corbeille (PATCH uniquement — jamais DELETE).
+ * Exige une confirmation JSON : id identique + trashed === true.
+ * N'appelle jamais getDriveFile (la vérification pré/post est à l'orchestration).
  *
  * @param {{
  *   token: string,
@@ -285,17 +438,28 @@ export async function trashDriveFile({
   fileId,
   fetchImpl = defaultFetchPage,
 }) {
-  if (typeof token !== 'string' || token.length === 0) {
+  if (!isValidAccessToken(token)) {
     return { ok: false, error: 'token manquant' }
   }
-  if (typeof fileId !== 'string' || fileId.length === 0) {
-    return { ok: false, error: 'fileId manquant' }
+  if (!isValidFileId(fileId)) {
+    return {
+      ok: false,
+      error:
+        typeof fileId === 'string' && fileId.length === 0
+          ? 'fileId manquant'
+          : 'fileId invalide',
+    }
   }
   if (typeof fetchImpl !== 'function') {
     return { ok: false, error: 'fetchImpl invalide' }
   }
 
-  const url = buildFileUrl(fileId)
+  let url
+  try {
+    url = buildTrashFileUrl(fileId)
+  } catch {
+    return { ok: false, error: 'fileId invalide' }
+  }
   const init = {
     method: 'PATCH',
     headers: {
@@ -329,5 +493,96 @@ export async function trashDriveFile({
     }
   }
 
+  let body
+  try {
+    body = await response.json()
+  } catch {
+    return {
+      ok: false,
+      error: 'confirmation ambiguë (JSON invalide)',
+      status: response.status,
+    }
+  }
+
+  if (body == null || typeof body !== 'object') {
+    return {
+      ok: false,
+      error: 'confirmation ambiguë (métadonnées absentes)',
+      status: response.status,
+    }
+  }
+
+  const confirmedId = /** @type {{ id?: unknown, trashed?: unknown }} */ (body).id
+  const confirmedTrashed =
+    /** @type {{ id?: unknown, trashed?: unknown }} */ (body).trashed
+
+  if (typeof confirmedId !== 'string' || confirmedId.length === 0) {
+    return {
+      ok: false,
+      error: 'confirmation ambiguë (id absent)',
+      status: response.status,
+    }
+  }
+  if (confirmedId !== fileId) {
+    return {
+      ok: false,
+      error: 'confirmation ambiguë (id divergent)',
+      status: response.status,
+    }
+  }
+  if (confirmedTrashed !== true) {
+    return {
+      ok: false,
+      error: 'confirmation ambiguë (trashed non confirmé)',
+      status: response.status,
+    }
+  }
+
   return { ok: true, fileId }
+}
+
+/**
+ * @param {unknown} body
+ * @param {string} expectedFileId
+ * @returns {{ ok: true, file: DriveFileMetadata } | { ok: false, error: string }}
+ */
+function parseDriveFileMetadata(body, expectedFileId) {
+  if (body == null || typeof body !== 'object') {
+    return { ok: false, error: 'métadonnées manquantes' }
+  }
+
+  const raw = /** @type {{ id?: unknown, name?: unknown, parents?: unknown, trashed?: unknown }} */ (
+    body
+  )
+
+  if (typeof raw.id !== 'string' || raw.id.length === 0) {
+    return { ok: false, error: 'id absent ou invalide' }
+  }
+  if (raw.id !== expectedFileId) {
+    return { ok: false, error: 'id divergent' }
+  }
+  if (typeof raw.name !== 'string' || raw.name.length === 0) {
+    return { ok: false, error: 'name absent ou invalide' }
+  }
+  if (!Array.isArray(raw.parents)) {
+    return { ok: false, error: 'parents absent ou invalide' }
+  }
+  for (const parent of raw.parents) {
+    if (typeof parent !== 'string') {
+      return { ok: false, error: 'parents de type invalide' }
+    }
+  }
+  if (typeof raw.trashed !== 'boolean') {
+    return { ok: false, error: 'trashed absent ou invalide' }
+  }
+
+  return {
+    ok: true,
+    file: {
+      id: raw.id,
+      name: raw.name,
+      parents: [...raw.parents],
+      trashed: raw.trashed,
+    },
+  }
 }
