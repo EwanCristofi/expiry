@@ -1,0 +1,163 @@
+# Application manuelle de la rétention Google Drive (F-02-D).
+# Déclenchement : workflow_dispatch uniquement — aucun cron / push / schedule.
+#
+# Verrouillage Actions : concurrency.group fixe ci-dessous.
+# Limite : ce verrou n'empêche pas une exécution hors GitHub Actions
+# (CLI locale, autre runner, autre dépôt).
+#
+# Aucun artifact. Aucun accès Neon. Aucun CURRENT_BACKUP_ID.
+name: Apply Backup Retention
+
+on:
+  workflow_dispatch:
+    inputs:
+      current_backup_name:
+        description: "Nom exact de la sauvegarde courante (backup_expiry_YYYY-MM-DD_HH-MM.sql.gz) — obligatoire, aucune valeur par défaut"
+        required: true
+        type: string
+
+# Empêche deux applications simultanées via Actions (cancel-in-progress: false).
+concurrency:
+  group: apply-backup-retention
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  apply-retention:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate current_backup_name input
+        env:
+          CURRENT_BACKUP_NAME: ${{ inputs.current_backup_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CURRENT_BACKUP_NAME:-}" ]; then
+            echo "CURRENT_BACKUP_NAME manquant"
+            exit 1
+          fi
+          # Une seule ligne, aucun caractère de contrôle
+          case "$CURRENT_BACKUP_NAME" in
+            *$'\n'*|*$'\r'*|*$'\t'*)
+              echo "CURRENT_BACKUP_NAME multiligne ou contrôle interdit"
+              exit 1
+              ;;
+          esac
+          case "$CURRENT_BACKUP_NAME" in
+            *[[:cntrl:]]*)
+              echo "CURRENT_BACKUP_NAME caractère de contrôle interdit"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$CURRENT_BACKUP_NAME" =~ ^backup_expiry_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}\.sql\.gz$ ]]; then
+            echo "CURRENT_BACKUP_NAME format invalide"
+            exit 1
+          fi
+          echo "CURRENT_BACKUP_NAME format accepté"
+
+      - name: Verify Google Drive secrets are present (names only)
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${GDRIVE_CLIENT_ID:-}" ]; then
+            echo "GDRIVE_CLIENT_ID manquant"
+            missing=1
+          else
+            echo "GDRIVE_CLIENT_ID présent"
+          fi
+          if [ -z "${GDRIVE_CLIENT_SECRET:-}" ]; then
+            echo "GDRIVE_CLIENT_SECRET manquant"
+            missing=1
+          else
+            echo "GDRIVE_CLIENT_SECRET présent"
+          fi
+          if [ -z "${GDRIVE_REFRESH_TOKEN:-}" ]; then
+            echo "GDRIVE_REFRESH_TOKEN manquant"
+            missing=1
+          else
+            echo "GDRIVE_REFRESH_TOKEN présent"
+          fi
+          if [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
+            echo "GDRIVE_FOLDER_ID manquant"
+            missing=1
+          else
+            echo "GDRIVE_FOLDER_ID présent"
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "Secrets Google Drive incomplets — arrêt"
+            exit 1
+          fi
+
+      - name: Refuse forbidden retention env overrides
+        run: |
+          set -euo pipefail
+          # Aucune valeur affichée — présence seule
+          forbidden=(
+            CURRENT_BACKUP_ID
+            RETENTION_MAX_TRASH_PER_RUN
+            RETENTION_AS_OF
+            RETENTION_TRASH
+            ALLOW_DESTRUCTIVE
+            DRIVE_MUTATE
+          )
+          for var in "${forbidden[@]}"; do
+            if [ -n "${!var:-}" ]; then
+              echo "${var} interdit dans ce workflow"
+              exit 1
+            fi
+            if [[ -v "$var" ]]; then
+              echo "${var} ne doit pas être défini (même vide)"
+              exit 1
+            fi
+          done
+          echo "aucune variable d'environnement interdite détectée"
+
+      - name: Apply backup retention
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          # Nom validé — jamais un ID ; jamais de défaut
+          CURRENT_BACKUP_NAME: ${{ inputs.current_backup_name }}
+          # Double activation littérale — non modifiable par inputs
+          RETENTION_DRY_RUN: "false"
+          RETENTION_APPLY: "CONFIRM_TRASH"
+        run: |
+          set -euo pipefail
+          # Garde-fous redondants avant Node (valeurs jamais echo)
+          if [[ -v CURRENT_BACKUP_ID ]]; then
+            echo "CURRENT_BACKUP_ID interdit"
+            exit 1
+          fi
+          if [[ -v RETENTION_MAX_TRASH_PER_RUN ]]; then
+            echo "RETENTION_MAX_TRASH_PER_RUN interdit"
+            exit 1
+          fi
+          if [ "${RETENTION_DRY_RUN}" != "false" ]; then
+            echo "RETENTION_DRY_RUN doit être exactement false"
+            exit 1
+          fi
+          if [ "${RETENTION_APPLY}" != "CONFIRM_TRASH" ]; then
+            echo "RETENTION_APPLY doit être exactement CONFIRM_TRASH"
+            exit 1
+          fi
+          node scripts/applyBackupRetention.js
