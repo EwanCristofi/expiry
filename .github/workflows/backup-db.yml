@@ -9,16 +9,44 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Install PostgreSQL Client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Export and compress database
         env:
           DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
         run: |
+          set -euo pipefail
           DATE=$(date +%Y-%m-%d_%H-%M)
-          pg_dump "$DATABASE_URL" | gzip > "backup_expiry_${DATE}.sql.gz"
-          echo "BACKUP_FILE=backup_expiry_${DATE}.sql.gz" >> "$GITHUB_ENV"
+          BACKUP_FILE="backup_expiry_${DATE}.sql.gz"
+          if [[ ! "$BACKUP_FILE" =~ ^backup_expiry_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}\.sql\.gz$ ]]; then
+            echo "nom de sauvegarde invalide"
+            exit 1
+          fi
+          pg_dump "$DATABASE_URL" | gzip > "$BACKUP_FILE"
+          # Une seule ligne validée — pas d'echo brut non contrôlé
+          printf 'BACKUP_FILE=%s\n' "$BACKUP_FILE" >> "$GITHUB_ENV"
+
+      - name: Verify gzip integrity
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKUP_FILE:-}" ]; then
+            echo "BACKUP_FILE missing"
+            exit 1
+          fi
+          if [[ ! "$BACKUP_FILE" =~ ^backup_expiry_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}\.sql\.gz$ ]]; then
+            echo "nom de sauvegarde invalide"
+            exit 1
+          fi
+          gzip -t "$BACKUP_FILE"
 
       - name: Upload to Google Drive
         env:
@@ -26,44 +54,16 @@ jobs:
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
-        run: |
-          set -euo pipefail
+        run: bash scripts/uploadBackupToDrive.sh
 
-          ACCESS_TOKEN=$(curl -s -X POST "https://oauth2.googleapis.com/token" \
-            -d "client_id=${GDRIVE_CLIENT_ID}" \
-            -d "client_secret=${GDRIVE_CLIENT_SECRET}" \
-            -d "refresh_token=${GDRIVE_REFRESH_TOKEN}" \
-            -d "grant_type=refresh_token" | jq -r '.access_token')
-
-          if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
-            echo "Failed to obtain Google Drive access token"
-            exit 1
-          fi
-
-          BOUNDARY="backup_boundary_$$"
-          METADATA=$(printf '{"name":"%s","parents":["%s"]}' "$BACKUP_FILE" "$GDRIVE_FOLDER_ID")
-
-          {
-            printf -- "--%s\r\n" "$BOUNDARY"
-            printf "Content-Type: application/json; charset=UTF-8\r\n\r\n"
-            printf "%s\r\n" "$METADATA"
-            printf -- "--%s\r\n" "$BOUNDARY"
-            printf "Content-Type: application/gzip\r\n\r\n"
-            cat "$BACKUP_FILE"
-            printf "\r\n--%s--\r\n" "$BOUNDARY"
-          } > multipart_body.bin
-
-          RESPONSE=$(curl -s -X POST \
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart" \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            -H "Content-Type: multipart/related; boundary=${BOUNDARY}" \
-            --data-binary @multipart_body.bin)
-
-          FILE_ID=$(echo "$RESPONSE" | jq -r '.id')
-
-          if [ -z "$FILE_ID" ] || [ "$FILE_ID" = "null" ]; then
-            echo "Upload failed. Response: $RESPONSE"
-            exit 1
-          fi
-
-          echo "Uploaded backup to Google Drive with file ID: $FILE_ID"
+      - name: Retention dry-run
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          CURRENT_BACKUP_ID: ${{ env.CURRENT_BACKUP_ID }}
+          CURRENT_BACKUP_NAME: ${{ env.BACKUP_FILE }}
+          # Forcé littéralement — aucun mode destructif dans ce workflow
+          RETENTION_DRY_RUN: "true"
+        run: node scripts/runBackupWorkflowRetention.js

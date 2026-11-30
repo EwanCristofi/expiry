@@ -35,3 +35,5 @@ code backup.docx
 
 # security audit
 SECURITY_AUDIT.md
+# local Neon dump artifacts (never commit)
+backup_expiry_*.sql.gz
