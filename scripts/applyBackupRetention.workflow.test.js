@@ -94,6 +94,47 @@ describe('F-02-D workflow — concurrence', () => {
   })
 })
 
+describe('F-02-D workflow — Environment GitHub', () => {
+  /** Bloc du job apply-retention jusqu’à (hors) la première step. */
+  function applyRetentionJobPreamble() {
+    const jobMatch = yaml.match(
+      /\n  apply-retention:\n([\s\S]*?)\n    steps:\n/,
+    )
+    assert.ok(jobMatch, 'job apply-retention avec steps attendu')
+    return jobMatch[1]
+  }
+
+  it('déclare environment sur le job Apply', () => {
+    const preamble = applyRetentionJobPreamble()
+    assert.match(preamble, /^    environment:\s*$/m)
+  })
+
+  it('nomme l’Environment backup-retention-approval', () => {
+    const preamble = applyRetentionJobPreamble()
+    assert.match(preamble, /^    environment:\s*$/m)
+    const nameLine = preamble.match(/^      name:\s*(.+?)\s*$/m)
+    assert.ok(nameLine, 'name Environment attendu sous environment:')
+    assert.equal(nameLine[1], 'backup-retention-approval')
+  })
+
+  it('place environment au niveau du job apply-retention avant steps', () => {
+    // Ordre structurel : job → environment → steps (pas sous une step)
+    assert.match(
+      yaml,
+      /\n  apply-retention:\n(?:    .*\n)*?    environment:\n      name:\s*backup-retention-approval\n    steps:\n/,
+    )
+    // Aucun environment indenté comme propriété d’étape (8 espaces)
+    assert.doesNotMatch(yaml, /^        environment:\s*$/m)
+    // Aucune step ne précède environment dans le job
+    const beforeSteps = yaml.slice(
+      yaml.indexOf('\n  apply-retention:\n'),
+      yaml.indexOf('\n    steps:\n', yaml.indexOf('\n  apply-retention:\n')),
+    )
+    assert.doesNotMatch(beforeSteps, /^\s+- name:/m)
+    assert.match(beforeSteps, /^    environment:\s*$/m)
+  })
+})
+
 describe('F-02-D workflow — permissions et artefacts', () => {
   it('accorde contents: read uniquement', () => {
     assert.match(yaml, /permissions:/)

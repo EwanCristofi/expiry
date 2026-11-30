@@ -27,6 +27,8 @@ permissions:
 jobs:
   apply-retention:
     runs-on: ubuntu-latest
+    environment:
+      name: backup-retention-approval
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
