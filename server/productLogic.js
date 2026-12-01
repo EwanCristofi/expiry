@@ -132,11 +132,13 @@ function normalizeScanNomProduit(nomProduit) {
 }
 
 /**
- * Résolution produit (référentiels partagés — hors RLS tenant).
+ * Résolution produit (référentiels partagés).
+ * SELECT via withPharmacy → rôle expiry_app (pas de SELECT direct runtime).
  * @param {string} rawCode
+ * @param {string} pharmacyId
  * @returns {Promise<{ nomProduit: string, typeProduit: 'medicament' | 'parapharma' } | null>}
  */
-export async function resolveProductName(rawCode) {
+export async function resolveProductName(rawCode, pharmacyId) {
   if (!rawCode) return null
 
   const cleanCode = String(rawCode).trim()
@@ -148,11 +150,13 @@ export async function resolveProductName(rawCode) {
   const paraVariants = preferLongerCodes(baseVariants)
 
   for (const code of medVariants) {
-    const medResult = await sqlImpl`
-      SELECT nom_medicament FROM medicaments_ref
-      WHERE TRIM(cip13::text) = ${code}
-      LIMIT 1
-    `
+    const [medResult] = await withPharmacyImpl(pharmacyId, [
+      sqlImpl`
+        SELECT nom_medicament FROM medicaments_ref
+        WHERE TRIM(cip13::text) = ${code}
+        LIMIT 1
+      `,
+    ])
     if (medResult?.[0]?.nom_medicament) {
       return {
         nomProduit: String(fixMojibake(medResult[0].nom_medicament)),
@@ -162,11 +166,13 @@ export async function resolveProductName(rawCode) {
   }
 
   for (const code of paraVariants) {
-    const paraResult = await sqlImpl`
-      SELECT nom_produit FROM parapharma_ref
-      WHERE TRIM(gtin::text) = ${code}
-      LIMIT 1
-    `
+    const [paraResult] = await withPharmacyImpl(pharmacyId, [
+      sqlImpl`
+        SELECT nom_produit FROM parapharma_ref
+        WHERE TRIM(gtin::text) = ${code}
+        LIMIT 1
+      `,
+    ])
     if (paraResult?.[0]?.nom_produit) {
       return {
         nomProduit: String(fixMojibake(paraResult[0].nom_produit)),

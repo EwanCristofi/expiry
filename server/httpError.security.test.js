@@ -858,7 +858,10 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
   it('GET /api/products/resolve SQL → 500 générique', async () => {
     const headers = await authHeaders()
     setProductLogicDbForTests({
-      sql: inertSqlReject('syntax error at or near'),
+      sql: inertSqlOk(),
+      withPharmacy: async () => {
+        throw new Error('syntax error at or near')
+      },
     })
     const res = await app.request(
       'http://localhost/api/products/resolve?code=3400930000000',

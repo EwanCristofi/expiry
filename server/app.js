@@ -432,8 +432,9 @@ app.patch(
 
 app.get('/api/products/resolve', requireAuth, requireActiveTrial, async (c) => {
   try {
+    const auth = c.get('auth')
     const code = c.req.query('code')
-    const resolved = await resolveProductName(code)
+    const resolved = await resolveProductName(code, auth.pharmacyId)
     return c.json({ product: resolved })
   } catch (err) {
     return respondError(c, err, 'api/products/resolve')
