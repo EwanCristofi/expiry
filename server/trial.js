@@ -1,5 +1,20 @@
 import { createSql } from './db.js'
 
+/** @type {null | (() => ReturnType<typeof createSql>)} */
+let trialSqlFactoryForTests = null
+
+/**
+ * Injection SQL trial (tests uniquement). Passer `null` pour restaurer Neon.
+ * @param {null | (() => ReturnType<typeof createSql>)} factory
+ */
+export function setTrialSqlFactoryForTests(factory) {
+  trialSqlFactoryForTests = factory
+}
+
+function getTrialSql() {
+  return trialSqlFactoryForTests ? trialSqlFactoryForTests() : createSql()
+}
+
 /**
  * @param {string} pharmacyId
  * @returns {Promise<{
@@ -12,12 +27,11 @@ import { createSql } from './db.js'
  * } | null>}
  */
 async function defaultGetPharmacyTrial(pharmacyId) {
-  const sql = createSql()
+  // M017 : public.trial_get_pharmacy — lecture pharmacies via SECURITY DEFINER.
+  const sql = getTrialSql()
   const rows = await sql`
     SELECT id, status, trial_ends_at
-    FROM pharmacies
-    WHERE id = ${pharmacyId}::uuid
-    LIMIT 1
+    FROM public.trial_get_pharmacy(${pharmacyId}::uuid)
   `
   const row = rows[0]
   if (!row) return null

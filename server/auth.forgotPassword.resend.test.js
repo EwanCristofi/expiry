@@ -96,9 +96,10 @@ function createMemoryPasswordResetStore(seedUsers = []) {
     },
     async saveResetTokenHash(userId, tokenHash, expiresAt) {
       const user = users.get(String(userId))
-      if (!user) throw new Error('user missing')
+      if (!user) return false
       user.reset_token = tokenHash
       user.reset_token_expires = expiresAt
+      return true
     },
     async clearResetTokenHashIfMatch(userId, tokenHash) {
       const user = users.get(String(userId))
@@ -151,6 +152,23 @@ describe('F-08 — énumération (réponse publique identique)', () => {
     })
     assert.deepEqual(result, NEUTRAL_BODY)
     assert.equal(sendCalls, 0)
+  })
+
+  it('1b. saveResetTokenHash → false : neutre, sans e-mail', async () => {
+    const store = createMemoryPasswordResetStore([
+      { id: 'user-1', email: 'pharma@example.com' },
+    ])
+    store.saveResetTokenHash = async () => false
+    let sendCalls = 0
+    const result = await requestPasswordReset('pharma@example.com', {
+      store,
+      sendEmail: async () => {
+        sendCalls += 1
+      },
+    })
+    assert.deepEqual(result, NEUTRAL_BODY)
+    assert.equal(sendCalls, 0)
+    assert.equal(store.users.get('user-1').reset_token, null)
   })
 
   it('2. adresse existante, Resend OK → même message', async () => {

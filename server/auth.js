@@ -113,6 +113,36 @@ function isUniqueViolation(err) {
 }
 
 /**
+ * Extrait le token `expiry:*` d’une erreur PostgreSQL DEFINER.
+ * @param {unknown} err
+ * @returns {string | null}
+ */
+function expiryToken(err) {
+  const message = String(
+    /** @type {{ message?: unknown, detail?: unknown }} */ (err)?.message ??
+      /** @type {{ detail?: unknown }} */ (err)?.detail ??
+      '',
+  )
+  const match = message.match(/expiry:[a-z0-9_]+/i)
+  return match ? match[0].toLowerCase() : null
+}
+
+/**
+ * Traduit SQLSTATE / tokens M017 Auth → AuthError métier.
+ * @param {unknown} err
+ * @returns {AuthError | null}
+ */
+function mapAuthDefinerError(err) {
+  if (err instanceof HttpError) return /** @type {AuthError} */ (err)
+  const code = String(/** @type {{ code?: unknown }} */ (err)?.code ?? '')
+  const token = expiryToken(err)
+  if (code === '22023' || token === 'expiry:bad_param') {
+    return publicAuthError('Paramètres invalides', 400)
+  }
+  return null
+}
+
+/**
  * Erreur auth / métier liée à l’authentification.
  *
  * L’exposition client est **opt-in** : passer `{ expose: true }` uniquement
@@ -244,13 +274,11 @@ export async function signToken(user) {
  * @returns {Promise<AuthUserRow | null>}
  */
 async function defaultFindAuthUserById(userId) {
-  // createSql() = rôle owner Neon : hors SET LOCAL ROLE expiry_app, sans app.pharmacy_id.
-  const sql = createSql()
+  // M017 : public.auth_find_user_by_id — pas de password_hash.
+  const sql = getAuthSql()
   const rows = await sql`
     SELECT id, email, role, pharmacy_id, session_version, is_active
-    FROM users
-    WHERE id = ${userId}::uuid
-    LIMIT 1
+    FROM public.auth_find_user_by_id(${userId}::uuid)
   `
   const row = rows[0]
   if (!row) return null
@@ -293,6 +321,8 @@ export async function loadAuthUser(userId) {
     return await finder(id)
   } catch (err) {
     if (err instanceof HttpError) throw err
+    const mapped = mapAuthDefinerError(err)
+    if (mapped) throw mapped
     logServerError('auth/loadAuthUser', err)
     throw internalHttpError(err)
   }
@@ -386,27 +416,24 @@ export function setLoginUserFinderForTests(fn) {
  * @returns {Promise<LoginUserRow | null>}
  */
 async function defaultFindLoginUserByEmail(email) {
-  // Client HTTP Neon frais (process.env.DATABASE_URL), une requête = un fetch.
-  const sql = createSql()
+  // M017 : seule fonction DEFINER autorisée à retourner password_hash (bcrypt interne).
+  const sql = getAuthSql()
   const rows = await sql`
     SELECT
-      u.id,
-      u.email,
-      u.password_hash,
-      u.nom,
-      u.role,
-      u.pharmacy_id,
-      u.session_version,
-      u.is_active,
-      p.nom AS pharmacy_nom,
-      p.code_client AS pharmacy_code_client,
-      p.siret AS pharmacy_siret,
-      p.status AS pharmacy_status,
-      p.trial_ends_at AS pharmacy_trial_ends_at
-    FROM users u
-    JOIN pharmacies p ON p.id = u.pharmacy_id
-    WHERE u.email = ${email}
-    LIMIT 1
+      id,
+      email,
+      password_hash,
+      nom,
+      role,
+      pharmacy_id,
+      session_version,
+      is_active,
+      pharmacy_nom,
+      pharmacy_code_client,
+      pharmacy_siret,
+      pharmacy_status,
+      pharmacy_trial_ends_at
+    FROM public.auth_find_user_by_email(${email})
   `
   return rows[0] ?? null
 }
@@ -427,6 +454,8 @@ export async function authenticateUser(email, password) {
     user = await finder(normalized)
   } catch (err) {
     if (err instanceof HttpError) throw err
+    const mapped = mapAuthDefinerError(err)
+    if (mapped) throw mapped
     logServerError('auth/authenticateUser', err)
     throw internalHttpError(err)
   }
@@ -508,62 +537,31 @@ export async function registerPharmacy(input) {
   ).toISOString()
 
   try {
-    const existingEmail = await sql`
-      SELECT id FROM users WHERE email = ${normalized} LIMIT 1
-    `
-    if (existingEmail[0]) {
-      throw publicAuthError('Cet email est déjà utilisé', 409)
-    }
-
-    const existingSiret = await sql`
-      SELECT id FROM pharmacies WHERE siret = ${siret} LIMIT 1
-    `
-    if (existingSiret[0]) {
-      throw publicAuthError('Ce SIRET est déjà associé à un espace pharmacie', 409)
-    }
-
     const passwordHash = await hashPasswordWithBcrypt(password, BCRYPT_ROUNDS)
     const codeClient = generateCodeClient(nom)
 
-    // CTE atomique : pharmacie + admin (évite une pharmacie orpheline).
+    // M017 : pharmacie + admin atomiques (évite une pharmacie orpheline).
     const rows = await sql`
-      WITH new_pharmacy AS (
-        INSERT INTO pharmacies (nom, code_client, siret, status, trial_ends_at)
-        VALUES (
-          ${nom},
-          ${codeClient},
-          ${siret},
-          'TRIAL',
-          ${trialEndsAt}::timestamptz
-        )
-        RETURNING
-          id,
-          nom,
-          code_client,
-          siret,
-          status,
-          trial_ends_at
-      ),
-      new_user AS (
-        INSERT INTO users (email, password_hash, pharmacy_id, role)
-        SELECT ${normalized}, ${passwordHash}, id, 'admin'
-        FROM new_pharmacy
-        RETURNING id, email, nom, role, pharmacy_id, session_version
-      )
       SELECT
-        u.id,
-        u.email,
-        u.nom,
-        u.role,
-        u.pharmacy_id,
-        u.session_version,
-        p.nom AS pharmacy_nom,
-        p.code_client AS pharmacy_code_client,
-        p.siret AS pharmacy_siret,
-        p.status AS pharmacy_status,
-        p.trial_ends_at AS pharmacy_trial_ends_at
-      FROM new_user u
-      JOIN new_pharmacy p ON p.id = u.pharmacy_id
+        id,
+        email,
+        nom,
+        role,
+        pharmacy_id,
+        session_version,
+        pharmacy_nom,
+        pharmacy_code_client,
+        pharmacy_siret,
+        pharmacy_status,
+        pharmacy_trial_ends_at
+      FROM public.pharmacy_register(
+        ${nom},
+        ${normalized},
+        ${passwordHash},
+        ${siret},
+        ${codeClient},
+        ${trialEndsAt}::timestamptz
+      )
     `
 
     const user = rows[0]
@@ -587,6 +585,8 @@ export async function registerPharmacy(input) {
     }
   } catch (err) {
     if (err instanceof HttpError) throw err
+    const mapped = mapAuthDefinerError(err)
+    if (mapped) throw mapped
     if (isUniqueViolation(err)) {
       const detail = String(err?.detail || err?.message || '')
       if (/siret/i.test(detail)) {
@@ -610,20 +610,17 @@ export async function getUserProfile(userId) {
     const sql = getAuthSql()
     const rows = await sql`
       SELECT
-        u.id,
-        u.email,
-        u.nom,
-        u.role,
-        u.pharmacy_id,
-        p.nom AS pharmacy_nom,
-        p.code_client AS pharmacy_code_client,
-        p.siret AS pharmacy_siret,
-        p.status AS pharmacy_status,
-        p.trial_ends_at AS pharmacy_trial_ends_at
-      FROM users u
-      JOIN pharmacies p ON p.id = u.pharmacy_id
-      WHERE u.id = ${userId}::uuid
-      LIMIT 1
+        id,
+        email,
+        nom,
+        role,
+        pharmacy_id,
+        pharmacy_nom,
+        pharmacy_code_client,
+        pharmacy_siret,
+        pharmacy_status,
+        pharmacy_trial_ends_at
+      FROM public.auth_get_user_profile(${userId}::uuid)
     `
     const user = rows[0]
     if (!user) return null
@@ -637,6 +634,8 @@ export async function getUserProfile(userId) {
     }
   } catch (err) {
     if (err instanceof HttpError) throw err
+    const mapped = mapAuthDefinerError(err)
+    if (mapped) throw mapped
     logServerError('auth/getUserProfile', err)
     throw internalHttpError(err)
   }
@@ -755,7 +754,7 @@ export function buildPasswordResetPath(token) {
  * Accès DB pour le flux reset (injectable en tests).
  * @typedef {{
  *   findUserByEmail: (email: string) => Promise<{ id: string, email: string } | null>,
- *   saveResetTokenHash: (userId: string, tokenHash: string, expiresAt: string) => Promise<void>,
+ *   saveResetTokenHash: (userId: string, tokenHash: string, expiresAt: string) => Promise<boolean | void>,
  *   clearResetTokenHashIfMatch: (userId: string, tokenHash: string) => Promise<boolean>,
  *   findUserByResetTokenHash: (tokenHash: string) => Promise<{ id: string, reset_token_expires: unknown } | null>,
  *   consumeResetToken: (
@@ -773,51 +772,45 @@ export function buildPasswordResetPath(token) {
 function createNeonPasswordResetStore() {
   return {
     async findUserByEmail(email) {
-      const sql = createSql()
+      const sql = getAuthSql()
       const rows = await sql`
         SELECT id, email
-        FROM users
-        WHERE lower(email) = ${email}
-        LIMIT 1
+        FROM public.auth_find_email_id(${email})
       `
       return rows[0]
         ? { id: String(rows[0].id), email: String(rows[0].email) }
         : null
     },
     async saveResetTokenHash(userId, tokenHash, expiresAt) {
-      const sql = createSql()
-      await sql`
-        UPDATE users
-        SET
-          reset_token = ${tokenHash},
-          reset_token_expires = ${expiresAt}::timestamptz
-        WHERE id = ${userId}::uuid
+      const sql = getAuthSql()
+      const rows = await sql`
+        SELECT public.password_reset_save_token(
+          ${userId}::uuid,
+          ${tokenHash},
+          ${expiresAt}::timestamptz
+        ) AS saved
       `
+      return Boolean(rows[0]?.saved)
     },
     /**
      * Invalide le jeton seulement s’il correspond encore à `tokenHash`
      * (ne touche pas un jeton plus récent ni `session_version`).
      */
     async clearResetTokenHashIfMatch(userId, tokenHash) {
-      const sql = createSql()
+      const sql = getAuthSql()
       const rows = await sql`
-        UPDATE users
-        SET
-          reset_token = NULL,
-          reset_token_expires = NULL
-        WHERE id = ${userId}::uuid
-          AND reset_token = ${tokenHash}
-        RETURNING id
+        SELECT public.password_reset_clear_token(
+          ${userId}::uuid,
+          ${tokenHash}
+        ) AS cleared
       `
-      return Array.isArray(rows) && rows.length > 0
+      return Boolean(rows[0]?.cleared)
     },
     async findUserByResetTokenHash(tokenHash) {
-      const sql = createSql()
+      const sql = getAuthSql()
       const rows = await sql`
         SELECT id, reset_token_expires
-        FROM users
-        WHERE reset_token = ${tokenHash}
-        LIMIT 1
+        FROM public.password_reset_find_by_hash(${tokenHash})
       `
       return rows[0]
         ? {
@@ -827,45 +820,22 @@ function createNeonPasswordResetStore() {
         : null
     },
     /**
-     * Consommation atomique : hash + expiration dans le WHERE, RETURNING.
-     * Une seule requête concurrente peut réussir pour un même jeton.
+     * Consommation atomique M017 : hash + expiration + bump session_version + audit
+     * dans `password_reset_consume` (single-winner sous concurrence).
      * @returns {Promise<boolean>} true si une ligne a été mise à jour
      */
     async consumeResetToken(userId, passwordHash, tokenHash, nowMs) {
-      const sql = createSql()
+      const sql = getAuthSql()
       const nowIso = new Date(nowMs).toISOString()
-      // Consommation + audit `password_reset_completed` atomiques (même statement).
       const rows = await sql`
-        WITH consumed AS (
-          UPDATE users
-          SET
-            password_hash = ${passwordHash},
-            reset_token = NULL,
-            reset_token_expires = NULL,
-            session_version = session_version + 1
-          WHERE id = ${userId}::uuid
-            AND reset_token = ${tokenHash}
-            AND reset_token_expires IS NOT NULL
-            AND reset_token_expires > ${nowIso}::timestamptz
-          RETURNING id, pharmacy_id
-        ),
-        audit AS (
-          INSERT INTO security_audit_logs (
-            pharmacy_id, actor_user_id, action, target_user_id, result, metadata
-          )
-          SELECT
-            consumed.pharmacy_id,
-            consumed.id,
-            'password_reset_completed',
-            consumed.id,
-            'success',
-            '{}'::jsonb
-          FROM consumed
-          RETURNING id
-        )
-        SELECT id FROM consumed
+        SELECT public.password_reset_consume(
+          ${userId}::uuid,
+          ${passwordHash},
+          ${tokenHash},
+          ${nowIso}::timestamptz
+        ) AS consumed
       `
-      return Array.isArray(rows) && rows.length > 0
+      return Boolean(rows[0]?.consumed)
     },
   }
 }
@@ -1065,7 +1035,16 @@ export async function requestPasswordReset(email, options = {}) {
 
   try {
     // Persiste uniquement l’empreinte — jamais le jeton clair.
-    await store.saveResetTokenHash(String(user.id), tokenHash, expiresAt)
+    // false = UPDATE 0 ligne (compte disparu entre lookup et save) :
+    // même réponse neutre qu’un compte absent, sans envoi d’e-mail.
+    const saved = await store.saveResetTokenHash(
+      String(user.id),
+      tokenHash,
+      expiresAt,
+    )
+    if (saved === false) {
+      return { message: NEUTRAL_FORGOT_MESSAGE }
+    }
   } catch (err) {
     if (err instanceof HttpError) throw err
     logServerError('auth/requestPasswordReset/update', err)

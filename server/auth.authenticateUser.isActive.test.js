@@ -199,7 +199,7 @@ describe('authenticateUser — is_active / SUSPENDED', () => {
     assert.equal(user.pharmacy.status, 'TRIAL')
   })
 
-  it('contrat source : SELECT login inclut is_active ; MDP avant refus désactivation', async () => {
+  it('contrat source : login via auth_find_user_by_email ; MDP avant refus désactivation', async () => {
     const { readFileSync } = await import('node:fs')
     const { dirname, join } = await import('node:path')
     const { fileURLToPath } = await import('node:url')
@@ -212,8 +212,12 @@ describe('authenticateUser — is_active / SUSPENDED', () => {
     const nextExport = src.indexOf('\nexport async function registerPharmacy')
     const loginSelect = src.slice(fnStart, authStart)
     const authBody = src.slice(authStart, nextExport)
-    assert.match(loginSelect, /u\.is_active/)
-    assert.match(loginSelect, /p\.status AS pharmacy_status/)
+    assert.match(loginSelect, /public\.auth_find_user_by_email\(/)
+    assert.match(loginSelect, /\bis_active\b/)
+    assert.match(loginSelect, /\bpharmacy_status\b/)
+    assert.match(loginSelect, /\bpassword_hash\b/)
+    assert.doesNotMatch(loginSelect, /FROM\s+users\b/i)
+    assert.doesNotMatch(loginSelect, /JOIN\s+pharmacies\b/i)
     const bcryptIdx = authBody.indexOf('comparePasswordWithBcrypt')
     const inactiveIdx = authBody.indexOf("parseDbIsActive(user.is_active)")
     const suspendedIdx = authBody.indexOf("SUSPENDED")

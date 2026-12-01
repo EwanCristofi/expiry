@@ -61,9 +61,10 @@ function createStore(seedEmails = []) {
     },
     async saveResetTokenHash(userId, tokenHash, expiresAt) {
       const user = users.get(String(userId))
-      if (!user) throw new Error('missing')
+      if (!user) return false
       user.reset_token = tokenHash
       user.reset_token_expires = expiresAt
+      return true
     },
     async clearResetTokenHashIfMatch() {
       return false

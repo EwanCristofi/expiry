@@ -566,6 +566,34 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
         },
       )
     })
+
+    it('création sans ligne retournée → 500 contrôlé (pas mapMember)', async () => {
+      setTeamSqlFactoryForTests(() => {
+        function sql() {
+          return Promise.resolve([])
+        }
+        return sql
+      })
+      await assert.rejects(
+        () =>
+          createTeamMember(PHARMACY_ID, USER_ID, {
+            email: 'x@y.z',
+            nom: 'X',
+            role: 'staff',
+            password: 'password12',
+          }),
+        (err) => {
+          const c = classifyHttpError(err)
+          assert.equal(c.status, 500)
+          assert.equal(c.message, GENERIC_HTTP_ERROR_MESSAGE)
+          assert.match(
+            String(err.cause?.message || err.message || ''),
+            /team_member_create returned no row/i,
+          )
+          return true
+        },
+      )
+    })
   })
 
   describe('admin', () => {
@@ -583,10 +611,12 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
       )
     })
 
-    it('pharmacie introuvable → 404 publique', async () => {
+    it('pharmacie introuvable → 404 publique (P0404 / expiry:not_found)', async () => {
       setAdminSqlFactoryForTests(() => {
         function sql() {
-          return Promise.resolve([])
+          const err = new Error('expiry:not_found')
+          err.code = 'P0404'
+          return Promise.reject(err)
         }
         return sql
       })
@@ -931,15 +961,19 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
       if (mode === 'sql') {
         return Promise.reject(new Error('neon connection refused'))
       }
-      if (text.includes('FROM users') && text.includes('email')) {
-        return Promise.resolve(
-          mode === 'email' ? [{ id: USER_ID }] : [],
-        )
-      }
-      if (text.includes('FROM pharmacies') && text.includes('siret')) {
-        return Promise.resolve(
-          mode === 'siret' ? [{ id: PHARMACY_ID }] : [],
-        )
+      if (text.includes('pharmacy_register(')) {
+        if (mode === 'email') {
+          const err = new Error('duplicate key value violates unique constraint')
+          err.code = '23505'
+          err.detail = 'Key (email)=(dup@test.local) already exists.'
+          return Promise.reject(err)
+        }
+        if (mode === 'siret') {
+          const err = new Error('duplicate key value violates unique constraint')
+          err.code = '23505'
+          err.detail = 'Key (siret)=(73282932000074) already exists.'
+          return Promise.reject(err)
+        }
       }
       return Promise.reject(new Error('unexpected register SQL'))
     }
@@ -1065,7 +1099,9 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
     process.env.ADMIN_USER_ID = USER_ID
     setAdminSqlFactoryForTests(() => {
       function sql() {
-        return Promise.resolve([])
+        const err = new Error('expiry:not_found')
+        err.code = 'P0404'
+        return Promise.reject(err)
       }
       return sql
     })
@@ -1118,21 +1154,34 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
 
   it('team dernier administrateur → 409 métier (HTTP)', async () => {
     const headers = await authHeaders()
+    const targetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
     setTeamSqlFactoryForTests(() => {
       function sql(strings) {
         const text = Array.from(strings).join(' ')
-        if (text.includes('SELECT id, role') || text.includes('FROM users')) {
-          if (text.includes('COUNT')) {
-            return Promise.resolve([{ count: 1 }])
-          }
-          return Promise.resolve([{ id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', role: 'admin' }])
+        if (text.includes('team_member_find(')) {
+          return Promise.resolve([
+            {
+              id: targetId,
+              email: 'last-admin@test.local',
+              nom: 'Last',
+              role: 'admin',
+              is_active: true,
+              session_version: 0,
+              created_at: new Date('2024-01-01T00:00:00.000Z'),
+            },
+          ])
+        }
+        if (text.includes('team_member_delete(')) {
+          const err = new Error('expiry:last_admin')
+          err.code = 'P0409'
+          return Promise.reject(err)
         }
         return Promise.resolve([])
       }
       return sql
     })
     const res = await app.request(
-      'http://localhost/api/team/users/dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      `http://localhost/api/team/users/${targetId}`,
       {
         method: 'DELETE',
         headers: {
@@ -1144,6 +1193,57 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
     assert.equal(res.status, 409)
     const body = await res.json()
     assert.match(body.error, /dernier administrateur/)
+  })
+
+  it('team delete compte plateforme → 403 (HTTP)', async () => {
+    const headers = await authHeaders()
+    const targetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const prevAdminUserId = process.env.ADMIN_USER_ID
+    process.env.ADMIN_USER_ID = targetId
+    let deleteCalls = 0
+    setTeamSqlFactoryForTests(() => {
+      function sql(strings) {
+        const text = Array.from(strings).join(' ')
+        if (text.includes('team_member_find(')) {
+          return Promise.resolve([
+            {
+              id: targetId,
+              email: 'platform@expiry.local',
+              nom: 'Platform',
+              role: 'admin',
+              is_active: true,
+              session_version: 0,
+              created_at: new Date('2024-01-01T00:00:00.000Z'),
+            },
+          ])
+        }
+        if (text.includes('team_member_delete(')) {
+          deleteCalls += 1
+          return Promise.resolve([{ id: targetId }])
+        }
+        return Promise.resolve([])
+      }
+      return sql
+    })
+    try {
+      const res = await app.request(
+        `http://localhost/api/team/users/${targetId}`,
+        {
+          method: 'DELETE',
+          headers: {
+            ...headers,
+            Origin: 'https://expiry.example.com',
+          },
+        },
+      )
+      assert.equal(res.status, 403)
+      const body = await res.json()
+      assert.match(body.error, /Compte plateforme protégé/)
+      assert.equal(deleteCalls, 0)
+    } finally {
+      if (prevAdminUserId === undefined) delete process.env.ADMIN_USER_ID
+      else process.env.ADMIN_USER_ID = prevAdminUserId
+    }
   })
 
   it('team update SQL → 500 générique (HTTP)', async () => {

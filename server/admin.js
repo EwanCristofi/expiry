@@ -5,10 +5,7 @@ import {
   logServerError,
   publicHttpError,
 } from './httpError.js'
-import {
-  prepareSecurityAuditEvent,
-  requireAuditUuid,
-} from './securityAudit.js'
+import { requireAuditUuid } from './securityAudit.js'
 
 /** @typedef {'TRIAL' | 'ACTIVE' | 'SUSPENDED'} PharmacyStatus */
 
@@ -69,172 +66,77 @@ export function pharmacyStatusLabel(status) {
 }
 
 /**
- * KPIs globaux + tableau pharmacies + santé DB (requêtes agrégées).
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function toIsoOrNull(value) {
+  if (value == null || value === '') return null
+  const d = new Date(/** @type {string | number | Date} */ (value))
+  if (Number.isNaN(d.getTime())) return null
+  return d.toISOString()
+}
+
+/**
+ * Projette le JSONB `admin_dashboard_snapshot` (M019) vers le contrat API Admin.
+ * Authz : uniquement Hono (`requireAuth` + `requirePlatformAdmin`).
  */
 export async function getAdminDashboard() {
-  const sql = createSql()
-
-  const kpiRows = await sql`
-    WITH active_window AS (
-      SELECT pharmacy_id
-      FROM scans
-      WHERE date_peremption >= (CURRENT_DATE - INTERVAL '3 months')
-        AND date_peremption < (date_trunc('month', CURRENT_DATE) + INTERVAL '15 months')
-    )
-    SELECT
-      (SELECT COUNT(*)::int FROM pharmacies) AS pharmacies_total,
-      (
-        SELECT COUNT(DISTINCT s.pharmacy_id)::int
-        FROM scans s
-        WHERE s.date_scan >= NOW() - INTERVAL '7 days'
-      ) AS pharmacies_active_7d,
-      (
-        SELECT COUNT(*)::int
-        FROM scans
-        WHERE date_scan >= NOW() - INTERVAL '7 days'
-      ) AS scans_7d,
-      (SELECT COUNT(*)::int FROM active_window) AS active_lines,
-      (
-        SELECT COALESCE(
-          ROUND(
-            COUNT(*)::numeric / NULLIF((SELECT COUNT(*) FROM pharmacies), 0),
-            1
-          ),
-          0
-        )
-        FROM active_window
-      ) AS active_lines_avg_per_pharmacy,
-      (
-        SELECT COUNT(*)::int
-        FROM scans
-        WHERE is_manual = TRUE
-      ) AS manual_entries,
-      (SELECT COUNT(*)::int FROM scans) AS scans_total,
-      (
-        SELECT ROUND(
-          100.0 * COUNT(*) FILTER (WHERE is_manual = TRUE)
-            / NULLIF(COUNT(*), 0),
-          1
-        )
-        FROM scans
-      ) AS manual_rate_pct,
-      (
-        SELECT MIN(date_peremption)::text
-        FROM scans
-      ) AS oldest_expiry_date,
-      (
-        SELECT MIN(date_scan)
-        FROM scans
-      ) AS oldest_scan_at,
-      (
-        SELECT COUNT(*)::int FROM pharmacies
-      ) AS pharmacies_rows,
-      (
-        SELECT COUNT(*)::int FROM users
-      ) AS users_rows,
-      (
-        SELECT COUNT(*)::int FROM zones_stockage
-      ) AS zones_rows,
-      (
-        SELECT COUNT(*)::int FROM scans
-      ) AS scans_rows
+  const sql = getSql()
+  const rows = await sql`
+    SELECT public.admin_dashboard_snapshot() AS snapshot
   `
-  const kpis = kpiRows[0]
+  const snapshot = rows[0]?.snapshot
+  const root =
+    snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)
+      ? /** @type {Record<string, unknown>} */ (snapshot)
+      : {}
 
-  const pharmacies = await sql`
-    WITH contact AS (
-      SELECT DISTINCT ON (pharmacy_id)
-        pharmacy_id,
-        email AS contact_email
-      FROM users
-      ORDER BY
-        pharmacy_id,
-        CASE WHEN lower(role) = 'admin' THEN 0 ELSE 1 END,
-        created_at ASC
-    ),
-    activity AS (
-      SELECT
-        pharmacy_id,
-        MAX(date_scan) AS last_activity_at,
-        COUNT(*) FILTER (
-          WHERE date_scan >= NOW() - INTERVAL '7 days'
-        )::int AS scans_7d,
-        COUNT(*) FILTER (
-          WHERE date_scan >= NOW() - INTERVAL '30 days'
-        )::int AS scans_30d
-      FROM scans
-      GROUP BY pharmacy_id
-    ),
-    inventory AS (
-      SELECT
-        pharmacy_id,
-        COUNT(*) FILTER (
-          WHERE date_peremption >= (CURRENT_DATE - INTERVAL '3 months')
-            AND date_peremption < (
-              date_trunc('month', CURRENT_DATE) + INTERVAL '15 months'
-            )
-        )::int AS active_lines,
-        COUNT(*) FILTER (
-          WHERE date_peremption >= CURRENT_DATE
-            AND date_peremption < (CURRENT_DATE + INTERVAL '90 days')
-        )::int AS due_90d
-      FROM scans
-      GROUP BY pharmacy_id
-    )
-    SELECT
-      p.id,
-      p.nom,
-      p.code_client,
-      p.status,
-      p.created_at,
-      p.trial_ends_at,
-      c.contact_email,
-      a.last_activity_at,
-      COALESCE(a.scans_7d, 0)::int AS scans_7d,
-      COALESCE(a.scans_30d, 0)::int AS scans_30d,
-      COALESCE(i.active_lines, 0)::int AS active_lines,
-      COALESCE(i.due_90d, 0)::int AS due_90d
-    FROM pharmacies p
-    LEFT JOIN contact c ON c.pharmacy_id = p.id
-    LEFT JOIN activity a ON a.pharmacy_id = p.id
-    LEFT JOIN inventory i ON i.pharmacy_id = p.id
-    ORDER BY p.created_at DESC
-  `
-
-  const kpi = kpis || {}
+  const kpiRaw =
+    root.kpis && typeof root.kpis === 'object' && !Array.isArray(root.kpis)
+      ? /** @type {Record<string, unknown>} */ (root.kpis)
+      : {}
+  const healthRaw =
+    root.health && typeof root.health === 'object' && !Array.isArray(root.health)
+      ? /** @type {Record<string, unknown>} */ (root.health)
+      : {}
+  const tableCountsRaw =
+    healthRaw.table_counts &&
+    typeof healthRaw.table_counts === 'object' &&
+    !Array.isArray(healthRaw.table_counts)
+      ? /** @type {Record<string, unknown>} */ (healthRaw.table_counts)
+      : {}
+  const pharmacyRows = Array.isArray(root.pharmacies) ? root.pharmacies : []
 
   return {
     kpis: {
-      pharmacies_active_7d: Number(kpi.pharmacies_active_7d ?? 0),
-      pharmacies_total: Number(kpi.pharmacies_total ?? 0),
-      scans_7d: Number(kpi.scans_7d ?? 0),
-      active_lines: Number(kpi.active_lines ?? 0),
+      pharmacies_active_7d: Number(kpiRaw.pharmacies_active_7d ?? 0),
+      pharmacies_total: Number(kpiRaw.pharmacies_total ?? 0),
+      scans_7d: Number(kpiRaw.scans_7d ?? 0),
+      active_lines: Number(kpiRaw.active_lines ?? 0),
       active_lines_avg_per_pharmacy: Number(
-        kpi.active_lines_avg_per_pharmacy ?? 0,
+        kpiRaw.active_lines_avg_per_pharmacy ?? 0,
       ),
-      manual_entries: Number(kpi.manual_entries ?? 0),
-      scans_total: Number(kpi.scans_total ?? 0),
+      manual_entries: Number(kpiRaw.manual_entries ?? 0),
+      scans_total: Number(kpiRaw.scans_total ?? 0),
       manual_rate_pct:
-        kpi.manual_rate_pct == null ? null : Number(kpi.manual_rate_pct),
+        kpiRaw.manual_rate_pct == null ? null : Number(kpiRaw.manual_rate_pct),
     },
-    pharmacies: pharmacies.map((row) => {
+    pharmacies: pharmacyRows.map((entry) => {
+      const row =
+        entry && typeof entry === 'object' && !Array.isArray(entry)
+          ? /** @type {Record<string, unknown>} */ (entry)
+          : {}
       const status = normalizePharmacyStatus(row.status)
       return {
-        id: String(row.id),
+        id: String(row.id ?? ''),
         nom: row.nom,
         code_client: row.code_client,
         contact_email: row.contact_email ? String(row.contact_email) : null,
         status,
         status_label: pharmacyStatusLabel(status),
-        created_at: row.created_at
-          ? new Date(row.created_at).toISOString()
-          : null,
-        trial_ends_at: row.trial_ends_at
-          ? new Date(row.trial_ends_at).toISOString()
-          : null,
-        last_activity_at: row.last_activity_at
-          ? new Date(row.last_activity_at).toISOString()
-          : null,
+        created_at: toIsoOrNull(row.created_at),
+        trial_ends_at: toIsoOrNull(row.trial_ends_at),
+        last_activity_at: toIsoOrNull(row.last_activity_at),
         scans_7d: Number(row.scans_7d ?? 0),
         scans_30d: Number(row.scans_30d ?? 0),
         active_lines: Number(row.active_lines ?? 0),
@@ -242,17 +144,15 @@ export async function getAdminDashboard() {
       }
     }),
     health: {
-      oldest_expiry_date: kpi.oldest_expiry_date
-        ? String(kpi.oldest_expiry_date)
+      oldest_expiry_date: healthRaw.oldest_expiry_date
+        ? String(healthRaw.oldest_expiry_date)
         : null,
-      oldest_scan_at: kpi.oldest_scan_at
-        ? new Date(kpi.oldest_scan_at).toISOString()
-        : null,
+      oldest_scan_at: toIsoOrNull(healthRaw.oldest_scan_at),
       table_counts: {
-        pharmacies: Number(kpi.pharmacies_rows ?? 0),
-        users: Number(kpi.users_rows ?? 0),
-        zones_stockage: Number(kpi.zones_rows ?? 0),
-        scans: Number(kpi.scans_rows ?? 0),
+        pharmacies: Number(tableCountsRaw.pharmacies ?? 0),
+        users: Number(tableCountsRaw.users ?? 0),
+        zones_stockage: Number(tableCountsRaw.zones_stockage ?? 0),
+        scans: Number(tableCountsRaw.scans ?? 0),
       },
     },
   }
@@ -289,16 +189,46 @@ function mapPharmacyRow(row) {
 }
 
 /**
- * Une seule requête PostgreSQL (CTE writable) :
- * 1. verrouille la pharmacie (`FOR UPDATE`) ;
- * 2. met à jour `pharmacies.status` ;
- * 3. n’incrémente `users.session_version` que si l’on passe réellement
- *    d’un statut ≠ SUSPENDED vers SUSPENDED ;
- * 4. écrit l’événement d’audit (même instruction).
+ * Extrait le token `expiry:*` d’une erreur PostgreSQL DEFINER.
+ * @param {unknown} err
+ * @returns {string | null}
+ */
+function expiryToken(err) {
+  const message = String(
+    /** @type {{ message?: unknown, detail?: unknown }} */ (err)?.message ??
+      /** @type {{ detail?: unknown }} */ (err)?.detail ??
+      '',
+  )
+  const match = message.match(/expiry:[a-z0-9_]+/i)
+  return match ? match[0].toLowerCase() : null
+}
+
+/**
+ * Traduit SQLSTATE / tokens M017 `pharmacy_set_status` → HttpError métier.
+ * @param {unknown} err
+ * @returns {HttpError | null}
+ */
+function mapAdminDefinerError(err) {
+  if (err instanceof HttpError) return err
+  const code = String(/** @type {{ code?: unknown }} */ (err)?.code ?? '')
+  const token = expiryToken(err)
+
+  if (code === 'P0404' || token === 'expiry:not_found') {
+    return publicHttpError('Pharmacie introuvable', 404)
+  }
+  if (code === '22023' || token === 'expiry:bad_param') {
+    return publicHttpError('Paramètres invalides', 400)
+  }
+  return null
+}
+
+/**
+ * Appel unique à `public.pharmacy_set_status` (M017 SECURITY DEFINER) :
+ * lock pharmacie, UPDATE conditionnel, bump `session_version` si transition
+ * réelle vers SUSPENDED, audit append — le tout atomique côté SQL.
+ * Idempotence : statut déjà égal → représentation courante, sans audit ni bump.
  *
- * Atomicité : une statement = une transaction implicite Neon/PostgreSQL.
- * Deux suspensions concurrentes se sérialisent sur le verrou ligne pharmacie ;
- * la seconde voit `previous_status = SUSPENDED` et ne re-bump pas.
+ * Projection API : champs `pharmacy_public` utiles uniquement (pas de `siret`).
  *
  * @param {string} pharmacyId
  * @param {'ACTIVE' | 'SUSPENDED'} status
@@ -306,66 +236,13 @@ function mapPharmacyRow(row) {
  */
 async function updatePharmacyStatusAtomic(pharmacyId, status, actorUserId) {
   const sql = getSql()
-  const action =
-    status === 'SUSPENDED' ? 'pharmacy_suspended' : 'pharmacy_reactivated'
-  const audit = prepareSecurityAuditEvent({
-    pharmacyId,
-    actorUserId,
-    action,
-    result: 'success',
-  })
   const rows = await sql`
-    WITH locked AS (
-      SELECT id, status AS previous_status
-      FROM pharmacies
-      WHERE id = ${pharmacyId}::uuid
-      FOR UPDATE
-    ),
-    updated AS (
-      UPDATE pharmacies AS p
-      SET status = ${status}
-      FROM locked AS l
-      WHERE p.id = l.id
-      RETURNING
-        p.id,
-        p.nom,
-        p.code_client,
-        p.status,
-        p.created_at,
-        p.trial_ends_at,
-        l.previous_status
-    ),
-    bumped AS (
-      UPDATE users AS u
-      SET session_version = u.session_version + 1
-      FROM updated AS upd
-      WHERE u.pharmacy_id = upd.id
-        AND upper(trim(upd.previous_status::text)) IS DISTINCT FROM 'SUSPENDED'
-        AND upper(trim(upd.status::text)) = 'SUSPENDED'
-      RETURNING u.id
-    ),
-    audit AS (
-      INSERT INTO security_audit_logs (
-        pharmacy_id, actor_user_id, action, target_user_id, result, metadata
-      )
-      SELECT
-        updated.id,
-        ${audit.actorUserId}::uuid,
-        ${audit.action},
-        NULL::uuid,
-        ${audit.result},
-        ${audit.metadataJson}::jsonb
-      FROM updated
-      RETURNING id
+    SELECT id, nom, code_client, status, trial_ends_at, created_at
+    FROM public.pharmacy_set_status(
+      ${pharmacyId}::uuid,
+      ${actorUserId}::uuid,
+      ${status}::text
     )
-    SELECT
-      id,
-      nom,
-      code_client,
-      status,
-      created_at,
-      trial_ends_at
-    FROM updated
   `
   return rows[0] ?? null
 }
@@ -374,7 +251,7 @@ async function updatePharmacyStatusAtomic(pharmacyId, status, actorUserId) {
  * Bascule le statut d’une pharmacie (ACTIVE ↔ SUSPENDED).
  * Un compte en TRIAL peut aussi être activé ou suspendu.
  * Transition réelle vers SUSPENDED → révocation atomique des JWT
- * (`session_version + 1` pour tous les users de la pharmacie).
+ * (`session_version + 1` pour tous les users de la pharmacie) via M017.
  *
  * @param {string} pharmacyId
  * @param {'ACTIVE' | 'SUSPENDED'} nextStatus
@@ -398,6 +275,8 @@ export async function updatePharmacyStatus(pharmacyId, nextStatus, actorUserId) 
     } catch (err) {
       lastErr = err
       if (err instanceof HttpError) throw err
+      const mapped = mapAdminDefinerError(err)
+      if (mapped) throw mapped
       if (attempt < STATUS_UPDATE_MAX_ATTEMPTS && isDeadlockError(err)) {
         continue
       }

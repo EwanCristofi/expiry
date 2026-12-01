@@ -220,8 +220,9 @@ function getAuditSql() {
 }
 
 /**
- * Insertion autonome (hors CTE métier). Préférer les CTE atomiques
- * dans team/admin/auth lorsque la mutation et l’audit doivent coexister.
+ * Écriture autonome via `security_audit_log_append` (hors CTE métier).
+ * Préférer les CTE atomiques dans team/admin/auth lorsque la mutation
+ * et l’audit doivent coexister.
  *
  * @param {{
  *   pharmacyId?: unknown,
@@ -236,14 +237,7 @@ export async function logSecurityAuditEvent(input) {
   const event = prepareSecurityAuditEvent(input)
   const sql = getAuditSql()
   await sql`
-    INSERT INTO security_audit_logs (
-      pharmacy_id,
-      actor_user_id,
-      action,
-      target_user_id,
-      result,
-      metadata
-    ) VALUES (
+    SELECT public.security_audit_log_append(
       ${event.pharmacyId}::uuid,
       ${event.actorUserId}::uuid,
       ${event.action},

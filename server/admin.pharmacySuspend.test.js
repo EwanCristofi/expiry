@@ -103,10 +103,13 @@ function makeUser(input) {
 }
 
 /**
- * Mock Neon tagged-template : sérialise les requêtes (simule FOR UPDATE).
+ * Mock Neon tagged-template pour `public.pharmacy_set_status` (M017).
+ * Sérialise les appels (simule le lock FOR UPDATE côté DEFINER).
+ * Les tests mockés ne valident pas PostgreSQL réel.
+ *
  * @param {Map<string, ReturnType<typeof makePharmacy>>} pharmacies
  * @param {Map<string, ReturnType<typeof makeUser>>} users
- * @param {{ failTimes?: number, failError?: Error }} [opts]
+ * @param {{ failTimes?: number, failError?: Error, calls?: unknown[][] }} [opts]
  */
 function createLockingAdminSql(pharmacies, users, opts = {}) {
   let chain = Promise.resolve()
@@ -114,6 +117,8 @@ function createLockingAdminSql(pharmacies, users, opts = {}) {
   const failError =
     opts.failError ??
     Object.assign(new Error('deadlock detected'), { code: '40P01' })
+  /** @type {unknown[][]} */
+  const calls = opts.calls ?? []
 
   /**
    * @param {() => unknown | Promise<unknown>} fn
@@ -143,33 +148,59 @@ function createLockingAdminSql(pharmacies, users, opts = {}) {
   function execute(text, values) {
     const normalized = text.replace(/\s+/g, ' ')
 
-    if (
-      normalized.includes('WITH locked AS') &&
-      normalized.includes('FOR UPDATE') &&
-      normalized.includes('session_version = u.session_version + 1')
-    ) {
+    if (normalized.includes('pharmacy_set_status(')) {
       if (failRemaining > 0) {
         failRemaining -= 1
         throw failError
       }
 
+      calls.push([...values])
       const pharmacyId = String(values[0])
-      const nextStatus = String(values[1])
-      const pharmacy = pharmacies.get(pharmacyId)
-      if (!pharmacy) return []
+      const actorUserId = String(values[1])
+      const nextStatus = String(values[2] || '')
+        .trim()
+        .toUpperCase()
 
-      const previousStatus = pharmacy.status
+      if (!pharmacyId || (nextStatus !== 'ACTIVE' && nextStatus !== 'SUSPENDED')) {
+        const err = new Error('expiry:bad_param')
+        err.code = '22023'
+        throw err
+      }
+      // actorUUID validé côté JS ; le mock exige juste sa présence.
+      if (!actorUserId) {
+        const err = new Error('expiry:bad_param')
+        err.code = '22023'
+        throw err
+      }
+
+      const pharmacy = pharmacies.get(pharmacyId)
+      if (!pharmacy) {
+        const err = new Error('expiry:not_found')
+        err.code = 'P0404'
+        throw err
+      }
+
+      const previousStatus = String(pharmacy.status || '')
+        .trim()
+        .toUpperCase()
+
+      // Idempotence M017 : no-op sans bump (audit délégué au DEFINER).
+      if (previousStatus === nextStatus) {
+        return [
+          {
+            id: pharmacy.id,
+            nom: pharmacy.nom,
+            code_client: pharmacy.code_client,
+            status: pharmacy.status,
+            created_at: pharmacy.created_at,
+            trial_ends_at: pharmacy.trial_ends_at,
+          },
+        ]
+      }
+
       pharmacy.status = nextStatus
 
-      const shouldBump =
-        String(previousStatus || '')
-          .trim()
-          .toUpperCase() !== 'SUSPENDED' &&
-        String(nextStatus || '')
-          .trim()
-          .toUpperCase() === 'SUSPENDED'
-
-      if (shouldBump) {
+      if (previousStatus !== 'SUSPENDED' && nextStatus === 'SUSPENDED') {
         for (const user of users.values()) {
           if (user.pharmacy_id === pharmacyId) {
             user.session_version += 1
@@ -312,21 +343,22 @@ after(() => {
 })
 
 describe('admin pharmacy suspend — contrats source', () => {
-  it('updatePharmacyStatus : CTE FOR UPDATE + bump conditionnel atomique', () => {
-    assert.match(adminSrc, /WITH locked AS/)
-    assert.match(adminSrc, /FOR UPDATE/)
+  it('updatePharmacyStatus délègue à public.pharmacy_set_status (M017)', () => {
+    assert.match(adminSrc, /public\.pharmacy_set_status\(/)
     assert.match(
       adminSrc,
-      /session_version = u\.session_version \+ 1/,
+      /FROM\s+public\.pharmacy_set_status\(\s*\$\{pharmacyId\}::uuid,\s*\$\{actorUserId\}::uuid,\s*\$\{status\}::text\s*\)/,
     )
-    assert.match(
-      adminSrc,
-      /IS DISTINCT FROM 'SUSPENDED'/,
-    )
-    assert.match(adminSrc, /upper\(trim\(upd\.status::text\)\) = 'SUSPENDED'/)
+    assert.doesNotMatch(adminSrc, /WITH locked AS/)
+    assert.doesNotMatch(adminSrc, /security_audit_log_append/)
+    assert.doesNotMatch(adminSrc, /prepareSecurityAuditEvent/)
+    assert.doesNotMatch(adminSrc, /UPDATE\s+pharmacies/i)
+    assert.doesNotMatch(adminSrc, /UPDATE\s+users/i)
+    assert.doesNotMatch(adminSrc, /INSERT\s+INTO\s+pharmacies/i)
+    assert.doesNotMatch(adminSrc, /INSERT\s+INTO\s+users/i)
   })
 
-  it('pas de double requête non transactionnelle pharmacies puis users', () => {
+  it('un seul appel SQL dans updatePharmacyStatusAtomic', () => {
     const fnStart = adminSrc.indexOf(
       'async function updatePharmacyStatusAtomic',
     )
@@ -348,7 +380,11 @@ describe('admin pharmacy suspend — contrats source', () => {
     assert.equal((body.match(/await sql`/g) || []).length, 1)
   })
 
-  it('retry deadlock 40P01', () => {
+  it('traduction tokens expiry:* / SQLSTATE M017 + retry 40P01', () => {
+    assert.match(adminSrc, /expiry:not_found/)
+    assert.match(adminSrc, /expiry:bad_param/)
+    assert.match(adminSrc, /P0404/)
+    assert.match(adminSrc, /22023/)
     assert.match(adminSrc, /40P01/)
     assert.match(adminSrc, /isDeadlockError/)
     assert.match(adminSrc, /STATUS_UPDATE_MAX_ATTEMPTS/)
@@ -362,6 +398,10 @@ describe('admin pharmacy suspend — contrats source', () => {
     assert.match(
       appSrc,
       /app\.patch\(\s*'\/api\/admin\/pharmacies\/:id\/status',\s*requireAuth,\s*requirePlatformAdmin/,
+    )
+    assert.match(
+      appSrc,
+      /updatePharmacyStatus\(\s*c\.req\.param\('id'\),\s*body\?\.status,\s*auth\.userId,/,
     )
     const dashIdx = appSrc.indexOf("'/api/admin/dashboard'")
     const statusIdx = appSrc.indexOf("'/api/admin/pharmacies/:id/status'")
@@ -401,6 +441,11 @@ describe('admin pharmacy suspend — contrats source', () => {
 
 describe('updatePharmacyStatus — suspension / réactivation', () => {
   it('ACTIVE → SUSPENDED : statut + bump session_version pour tous ses users', async () => {
+    /** @type {unknown[][]} */
+    const calls = []
+    setAdminSqlFactoryForTests(() =>
+      createLockingAdminSql(pharmacies, users, { calls }),
+    )
     const beforeA1 = users.get(USER_A1).session_version
     const beforeA2 = users.get(USER_A2).session_version
     const beforePlatform = users.get(USER_PLATFORM).session_version
@@ -413,6 +458,10 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
     assert.equal(users.get(USER_A2).session_version, beforeA2 + 1)
     assert.equal(users.get(USER_PLATFORM).session_version, beforePlatform + 1)
     assert.equal(users.get(USER_B1).session_version, beforeB)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], [PHARMACY_A, USER_PLATFORM, 'SUSPENDED'])
+    assert.equal('siret' in result, false)
+    assert.equal('audit_id' in result, false)
   })
 
   it('TRIAL → SUSPENDED : même résultat', async () => {
@@ -469,23 +518,43 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
     assert.equal(pharmacies.get(PHARMACY_B).status, 'ACTIVE')
   })
 
-  it('pharmacie introuvable → Error 404-compatible', async () => {
+  it('pharmacie introuvable → 404 via expiry:not_found / P0404', async () => {
     await assert.rejects(
       () =>
         updatePharmacyStatus('99999999-9999-4999-8999-999999999999', 'SUSPENDED', USER_PLATFORM),
       (err) => {
+        assert.equal(err.status, 404)
+        assert.equal(err.expose, true)
         assert.match(String(err.message), /introuvable/i)
         return true
       },
     )
   })
 
-  it('statut TRIAL rejeté (inchangé)', async () => {
+  it('statut TRIAL rejeté côté JS (inchangé, sans appel SQL)', async () => {
+    /** @type {unknown[][]} */
+    const calls = []
+    setAdminSqlFactoryForTests(() =>
+      createLockingAdminSql(pharmacies, users, { calls }),
+    )
     await assert.rejects(
       () => updatePharmacyStatus(PHARMACY_A, /** @type {any} */ ('TRIAL'), USER_PLATFORM),
       /Statut invalide/,
     )
     assert.equal(pharmacies.get(PHARMACY_A).status, 'ACTIVE')
+    assert.equal(calls.length, 0)
+  })
+
+  it('acteur toujours celui passé au service (jamais dérivé du statut body)', async () => {
+    /** @type {unknown[][]} */
+    const calls = []
+    setAdminSqlFactoryForTests(() =>
+      createLockingAdminSql(pharmacies, users, { calls }),
+    )
+    await updatePharmacyStatus(PHARMACY_A, 'SUSPENDED', USER_PLATFORM)
+    assert.equal(calls[0][1], USER_PLATFORM)
+    assert.notEqual(calls[0][1], 'SUSPENDED')
+    assert.equal(calls[0][2], 'SUSPENDED')
   })
 
   it('deux suspensions concurrentes : une seule vague de bumps', async () => {
@@ -620,6 +689,12 @@ describe('suspension → JWT / login / admin', () => {
     })
     assert.ok(await resolveAuthSession(freshToken))
 
+    /** @type {unknown[][]} */
+    const statusCalls = []
+    setAdminSqlFactoryForTests(() =>
+      createLockingAdminSql(pharmacies, users, { calls: statusCalls }),
+    )
+
     const { requireAuth, requirePlatformAdmin } = await import(
       `./app.js?pharmacySuspend=${Date.now()}`
     )
@@ -649,6 +724,7 @@ describe('suspension → JWT / login / admin', () => {
     assert.equal(dash.status, 200)
 
     const versionBeforeReactivate = users.get(USER_A1).session_version
+    const spoofActor = '99999999-9999-4999-8999-999999999999'
     const patch = await h.request(
       `http://localhost/api/admin/pharmacies/${PHARMACY_A}/status`,
       {
@@ -657,7 +733,7 @@ describe('suspension → JWT / login / admin', () => {
           Authorization: `Bearer ${freshToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ status: 'ACTIVE' }),
+        body: JSON.stringify({ status: 'ACTIVE', actor_user_id: spoofActor }),
       },
     )
     assert.equal(patch.status, 200)
@@ -665,12 +741,17 @@ describe('suspension → JWT / login / admin', () => {
     assert.equal(body.pharmacy.status, 'ACTIVE')
     assert.equal(pharmacies.get(PHARMACY_A).status, 'ACTIVE')
     assert.equal(users.get(USER_A1).session_version, versionBeforeReactivate)
+    assert.equal(statusCalls.length, 1)
+    assert.deepEqual(statusCalls[0], [PHARMACY_A, USER_PLATFORM, 'ACTIVE'])
+    assert.notEqual(statusCalls[0][1], spoofActor)
+    assert.equal('siret' in body.pharmacy, false)
   })
 
   it('getAdminDashboard / normalizePharmacyStatus inchangés (pas de régression API)', () => {
     assert.match(adminSrc, /export async function getAdminDashboard/)
     assert.match(adminSrc, /export function normalizePharmacyStatus/)
     assert.match(adminSrc, /pharmacies_active_7d/)
+    assert.match(adminSrc, /public\.admin_dashboard_snapshot\(/)
     assert.equal(normalizePharmacyStatus('trial'), 'TRIAL')
     assert.equal(normalizePharmacyStatus('active'), 'ACTIVE')
     assert.equal(normalizePharmacyStatus('suspended'), 'SUSPENDED')

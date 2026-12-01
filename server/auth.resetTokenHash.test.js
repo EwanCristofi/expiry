@@ -73,9 +73,10 @@ function createMemoryPasswordResetStore(seedUsers = []) {
     },
     async saveResetTokenHash(userId, tokenHash, expiresAt) {
       const user = users.get(String(userId))
-      if (!user) throw new Error('user missing')
+      if (!user) return false
       user.reset_token = tokenHash
       user.reset_token_expires = expiresAt
+      return true
     },
     async clearResetTokenHashIfMatch(userId, tokenHash) {
       const user = users.get(String(userId))
@@ -280,7 +281,7 @@ describe('resetPasswordWithToken — validation via empreinte', () => {
     }
   })
 
-  it('contrat source Neon : consumeResetToken atomique (hash + expires + session_version + RETURNING)', async () => {
+  it('contrat source : consumeResetToken délègue à password_reset_consume (M017)', async () => {
     const { readFileSync } = await import('node:fs')
     const { dirname, join } = await import('node:path')
     const { fileURLToPath } = await import('node:url')
@@ -288,16 +289,20 @@ describe('resetPasswordWithToken — validation via empreinte', () => {
       join(dirname(fileURLToPath(import.meta.url)), 'auth.js'),
       'utf8',
     )
-    assert.match(
-      src,
-      /password_hash\s*=\s*\$\{passwordHash\}[\s\S]*?session_version\s*=\s*session_version\s*\+\s*1/,
+    const consume = src.match(
+      /async consumeResetToken\([\s\S]*?return Boolean\(rows\[0\]\?\.consumed\)/,
     )
-    assert.match(src, /AND reset_token = \$\{tokenHash\}/)
+    assert.ok(consume, 'consumeResetToken introuvable')
+    const body = consume[0]
+    assert.match(body, /public\.password_reset_consume\(/)
     assert.match(
-      src,
-      /AND reset_token_expires > \$\{nowIso\}::timestamptz/,
+      body,
+      /password_reset_consume\(\s*\$\{userId\}::uuid,\s*\$\{passwordHash\},\s*\$\{tokenHash\},\s*\$\{nowIso\}::timestamptz\s*\)/,
     )
-    assert.match(src, /RETURNING id/)
+    assert.doesNotMatch(body, /UPDATE\s+users/i)
+    assert.doesNotMatch(body, /security_audit_log_append/)
+    assert.doesNotMatch(body, /INSERT\s+INTO\s+security_audit_logs/i)
+    assert.equal((body.match(/await sql`/g) || []).length, 1)
   })
 
   it('refuse un token incorrect', async () => {
@@ -412,6 +417,47 @@ describe('resetPasswordWithToken — validation via empreinte', () => {
         assert.match(err.message, /invalide ou a expiré/)
         return true
       },
+    )
+  })
+})
+
+describe('F09-B10-B3-C — auth.js branchement M017 (contrats source)', () => {
+  it('fonctions DEFINER câblées ; pas de mutation/lecture directe users/pharmacies', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { dirname, join } = await import('node:path')
+    const { fileURLToPath } = await import('node:url')
+    const src = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'auth.js'),
+      'utf8',
+    )
+    assert.match(src, /public\.pharmacy_register\(/)
+    assert.match(src, /public\.auth_find_user_by_email\(/)
+    assert.match(src, /public\.auth_find_user_by_id\(/)
+    assert.match(src, /public\.auth_get_user_profile\(/)
+    assert.match(src, /public\.auth_find_email_id\(/)
+    assert.match(src, /public\.password_reset_save_token\(/)
+    assert.match(src, /Boolean\(rows\[0\]\?\.saved\)/)
+    assert.match(src, /saved === false/)
+    assert.match(src, /public\.password_reset_clear_token\(/)
+    assert.match(src, /public\.password_reset_find_by_hash\(/)
+    assert.match(src, /public\.password_reset_consume\(/)
+    assert.doesNotMatch(src, /FROM\s+users\b/i)
+    assert.doesNotMatch(src, /JOIN\s+pharmacies\b/i)
+    assert.doesNotMatch(src, /FROM\s+pharmacies\b/i)
+    assert.doesNotMatch(src, /INSERT\s+INTO\s+users\b/i)
+    assert.doesNotMatch(src, /INSERT\s+INTO\s+pharmacies\b/i)
+    assert.doesNotMatch(src, /UPDATE\s+users\b/i)
+    assert.doesNotMatch(src, /UPDATE\s+pharmacies\b/i)
+    assert.doesNotMatch(src, /security_audit_log_append/)
+    // password_hash uniquement via auth_find_user_by_email + bcrypt interne.
+    const loginFn = src.slice(
+      src.indexOf('async function defaultFindLoginUserByEmail'),
+      src.indexOf('export async function authenticateUser'),
+    )
+    assert.match(loginFn, /password_hash/)
+    assert.doesNotMatch(
+      src.slice(src.indexOf('export async function getUserProfile')),
+      /password_hash/,
     )
   })
 })

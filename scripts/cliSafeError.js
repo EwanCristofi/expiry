@@ -22,6 +22,12 @@ const ALLOWED_ERROR_TYPES = new Set([
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/
 
+const SEVERITY_RE = /^(ERROR|FATAL|PANIC|WARNING|NOTICE|DEBUG|INFO|LOG)$/i
+const POSITION_RE = /^\d{1,9}$/
+/** CONTEXT PL/pgSQL sûr uniquement (pas de SQL / texte libre). */
+const WHERE_LINE_RE =
+  /^PL\/pgSQL function [A-Za-z0-9_$.]+ line \d{1,6} at (?:RAISE|SQL statement)$/
+
 /**
  * Erreur applicative CLI au message statique contrôlé.
  * Ne jamais y placer un message provenant d’un driver SQL ou d’une URL.
@@ -82,6 +88,50 @@ export function sanitizeIdent(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+export function pickSeverity(value) {
+  if (typeof value !== 'string') return undefined
+  const s = value.trim()
+  if (!SEVERITY_RE.test(s)) return undefined
+  return s.toUpperCase()
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+export function pickPosition(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined
+  const s = String(value).trim()
+  if (!POSITION_RE.test(s)) return undefined
+  return s
+}
+
+/**
+ * Ne conserve que les lignes CONTEXT PL/pgSQL allowlistées.
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+export function pickSafeWhere(value) {
+  if (typeof value !== 'string') return undefined
+  const lines = value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  /** @type {string[]} */
+  const safe = []
+  for (const line of lines) {
+    if (line.length <= 160 && WHERE_LINE_RE.test(line)) {
+      safe.push(line)
+    }
+  }
+  if (safe.length === 0) return undefined
+  return safe.slice(0, 3).join(' | ')
+}
+
+/**
  * @param {unknown} err
  * @returns {string}
  */
@@ -111,6 +161,33 @@ function diagnosticSource(err) {
 }
 
 /**
+ * Champs PostgreSQL sûrs lus sur la source technique (jamais message/detail/…).
+ * @param {unknown} source
+ * @returns {{
+ *   severity?: string,
+ *   position?: string,
+ *   where?: string,
+ *   routine?: string,
+ *   schema?: string,
+ *   table?: string,
+ *   column?: string,
+ * }}
+ */
+function pickSafePgFields(source) {
+  if (source == null || typeof source !== 'object') return {}
+  const obj = /** @type {Record<string, unknown>} */ (source)
+  return {
+    severity: pickSeverity(obj.severity),
+    position: pickPosition(obj.position),
+    where: pickSafeWhere(obj.where),
+    routine: sanitizeIdent(obj.routine),
+    schema: sanitizeIdent(obj.schema),
+    table: sanitizeIdent(obj.table),
+    column: sanitizeIdent(obj.column),
+  }
+}
+
+/**
  * Construit une (ou deux) ligne(s) de diagnostic CLI contrôlée.
  *
  * @param {{
@@ -136,6 +213,7 @@ export function formatCliFailure(opts = {}) {
       : undefined)
   const appCode =
     err instanceof CliSafeError ? sanitizeIdent(err.code) : undefined
+  const pgFields = pickSafePgFields(source)
 
   /** @type {string[]} */
   const parts = ['[CLI]']
@@ -144,6 +222,13 @@ export function formatCliFailure(opts = {}) {
   if (appCode) parts.push(`code=${appCode}`)
   parts.push(`type=${type}`)
   if (pgCode) parts.push(`pgCode=${pgCode}`)
+  if (pgFields.severity) parts.push(`severity=${pgFields.severity}`)
+  if (pgFields.position) parts.push(`position=${pgFields.position}`)
+  if (pgFields.where) parts.push(`where=${JSON.stringify(pgFields.where)}`)
+  if (pgFields.routine) parts.push(`routine=${pgFields.routine}`)
+  if (pgFields.schema) parts.push(`schema=${pgFields.schema}`)
+  if (pgFields.table) parts.push(`table=${pgFields.table}`)
+  if (pgFields.column) parts.push(`column=${pgFields.column}`)
 
   const diag = parts.join(' ')
 

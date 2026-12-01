@@ -356,54 +356,32 @@ describe('F-04 — is_active (équipe) : facultatif, strict si présent', () => 
         const text = strings.join(' ')
         const normalized = text.replace(/\s+/g, ' ')
 
-        // Mutations + audit CTE avant le SELECT final (même fragment de colonnes).
-        if (
-          normalized.includes('WITH locked_admins') &&
-          normalized.includes('is_active = false')
-        ) {
+        if (normalized.includes('team_member_find(')) {
           const pharmacyId = String(values[0])
           const targetId = String(values[1])
-          if (
-            targetId === STAFF_ID &&
-            pharmacyId === PHARMACY_ID &&
-            staffRow.is_active
-          ) {
-            staffRow.is_active = false
-            staffRow.session_version += 1
-            return Promise.resolve([{ ...staffRow }])
-          }
-          return Promise.resolve([])
-        }
-
-        if (
-          normalized.includes('SET is_active = true') &&
-          normalized.includes('is_active = false')
-        ) {
-          const targetId = String(values[0])
-          const pharmacyId = String(values[1])
-          if (
-            targetId === STAFF_ID &&
-            pharmacyId === PHARMACY_ID &&
-            !staffRow.is_active
-          ) {
-            staffRow.is_active = true
-            return Promise.resolve([{ ...staffRow }])
-          }
-          return Promise.resolve([])
-        }
-
-        if (
-          normalized.includes(
-            'SELECT id, email, nom, role, is_active, session_version, created_at',
-          ) &&
-          normalized.includes('LIMIT 1')
-        ) {
-          const targetId = String(values[0])
-          const pharmacyId = String(values[1])
           if (targetId === STAFF_ID && pharmacyId === PHARMACY_ID) {
             return Promise.resolve([{ ...staffRow }])
           }
           return Promise.resolve([])
+        }
+
+        if (normalized.includes('team_member_set_active(')) {
+          const pharmacyId = String(values[0])
+          const targetId = String(values[2])
+          const nextActive = values[3] === true
+          if (targetId !== STAFF_ID || pharmacyId !== PHARMACY_ID) {
+            return Promise.resolve([])
+          }
+          if (staffRow.is_active === nextActive) {
+            return Promise.resolve([{ ...staffRow }])
+          }
+          if (!nextActive) {
+            staffRow.is_active = false
+            staffRow.session_version += 1
+          } else {
+            staffRow.is_active = true
+          }
+          return Promise.resolve([{ ...staffRow }])
         }
 
         throw new Error(`SQL inattendue dans test F-04 is_active: ${text}`)
