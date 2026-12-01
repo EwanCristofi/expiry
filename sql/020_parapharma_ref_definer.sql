@@ -350,7 +350,8 @@ ALTER FUNCTION public.try_create_parapharma_ref(TEXT, TEXT, UUID, UUID, INT)
 -- ---------------------------------------------------------------------------
 SET LOCAL ROLE expiry_parapharma_owner;
 
-REVOKE ALL ON FUNCTION public.try_create_parapharma_ref(TEXT, TEXT, UUID, UUID, INT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.try_create_parapharma_ref(TEXT, TEXT, UUID, UUID, INT)
+  FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.try_create_parapharma_ref(TEXT, TEXT, UUID, UUID, INT)
   TO expiry_runtime;
@@ -371,14 +372,14 @@ BEGIN
 END
 $m020_grant_migrator$;
 
-RESET ROLE;
-
--- Défense en profondeur (migrateur) : expiry_app sans EXECUTE
+-- Défense en profondeur : expiry_app sans EXECUTE (sous propriétaire DEFINER)
 REVOKE ALL ON FUNCTION public.try_create_parapharma_ref(TEXT, TEXT, UUID, UUID, INT)
   FROM expiry_app;
 
 COMMENT ON FUNCTION public.try_create_parapharma_ref(TEXT, TEXT, UUID, UUID, INT) IS
   'F09-M020 SECURITY DEFINER owned by expiry_parapharma_owner; quota mensuel parapharma_ref + ledger; EXECUTE runtime/migrator only; no app.pharmacy_id';
+
+RESET ROLE;
 
 -- ---------------------------------------------------------------------------
 -- Phase 3b — Révoquer CREATE temporaire (ownership déjà fixé)

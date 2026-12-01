@@ -247,7 +247,7 @@ describe('migrateParapharmaRefDefiner — contrat SQL 020 (texte)', () => {
   it('ACL EXECUTE : runtime + migrateur ; pas PUBLIC / expiry_app', () => {
     assert.match(
       raw,
-      /REVOKE ALL ON FUNCTION public\.try_create_parapharma_ref\(TEXT, TEXT, UUID, UUID, INT\) FROM PUBLIC/,
+      /REVOKE\s+ALL ON FUNCTION public\.try_create_parapharma_ref\(TEXT, TEXT, UUID, UUID, INT\)\s+FROM PUBLIC/,
     )
     assert.match(
       raw,

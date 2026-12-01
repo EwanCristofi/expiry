@@ -936,14 +936,18 @@ export async function deleteScan(pharmacyId, scanId) {
 
 /**
  * Purge globale des scans périmés depuis plus de 3 mois.
- * Exécutée hors RLS (rôle owner Neon) pour couvrir tous les tenants.
+ * Via `public.cleanup_expired_scans()` (F09-M021 SECURITY DEFINER /
+ * expiry_cleanup_owner) — callable par expiry_runtime sans DELETE table.
  * @returns {Promise<{ deleted: number }>}
  */
 export async function cleanupExpiredScans() {
   const rows = await sqlImpl`
-    DELETE FROM scans
-    WHERE date_peremption < (CURRENT_DATE - INTERVAL '3 months')
-    RETURNING id
+    SELECT public.cleanup_expired_scans() AS deleted
   `
-  return { deleted: Array.isArray(rows) ? rows.length : 0 }
+  const raw = rows?.[0]?.deleted
+  const deleted = Number(raw ?? 0)
+  if (!Number.isFinite(deleted) || deleted < 0) {
+    throw new Error('Réponse invalide de cleanup_expired_scans')
+  }
+  return { deleted }
 }

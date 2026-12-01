@@ -888,6 +888,29 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
     assert.match(body.error, /GTIN invalide/)
   })
 
+  it('cron cleanup OK → 200 + deleted', async () => {
+    /** @type {{ text: string }[]} */
+    const sqlCalls = []
+    const sqlOk = Object.assign(
+      async (strings, ..._values) => {
+        const text = Array.from(strings).join('?')
+        sqlCalls.push({ text })
+        return [{ deleted: 12 }]
+      },
+      { query: (text, values) => ({ text, values }) },
+    )
+    setProductLogicDbForTests({ sql: sqlOk })
+    const res = await app.request('http://localhost/api/cron/cleanup', {
+      headers: { Authorization: 'Bearer test-cron-secret-16chars' },
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.deepEqual(body, { ok: true, deleted: 12 })
+    assert.equal(sqlCalls.length, 1)
+    assert.match(sqlCalls[0].text, /cleanup_expired_scans\s*\(/i)
+    assert.doesNotMatch(sqlCalls[0].text, /DELETE\s+FROM\s+scans/i)
+  })
+
   it('cron erreur interne → message générique', async () => {
     setProductLogicDbForTests({
       sql: inertSqlReject('neon connection refused'),
