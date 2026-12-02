@@ -384,6 +384,46 @@ export async function resolveAuthSession(token) {
   }
 }
 
+/** @type {null | ((userId: string) => Promise<boolean>)} */
+let bumpSessionVersionOverride = null
+
+/**
+ * Injection bump session_version (tests uniquement). Passer `null` pour restaurer.
+ * @param {null | ((userId: string) => Promise<boolean>)} fn
+ */
+export function setBumpAuthSessionVersionForTests(fn) {
+  bumpSessionVersionOverride = fn
+}
+
+/**
+ * Incrémente `users.session_version` via DEFINER M023 (révocation globale JWT).
+ * @param {string} userId
+ * @returns {Promise<boolean>} true uniquement si une ligne a été modifiée
+ * @throws {AuthError} status 500 si la base est indisponible
+ */
+export async function bumpAuthSessionVersion(userId) {
+  const id = String(userId ?? '').trim()
+  if (!id) {
+    throw new AuthError('Révocation de session impossible (userId manquant)', 500)
+  }
+  try {
+    if (bumpSessionVersionOverride) {
+      return Boolean(await bumpSessionVersionOverride(id))
+    }
+    const sql = getAuthSql()
+    const rows = await sql`
+      SELECT public.auth_bump_session_version(${id}::uuid) AS bumped
+    `
+    return Boolean(rows[0]?.bumped)
+  } catch (err) {
+    if (err instanceof HttpError) throw err
+    const mapped = mapAuthDefinerError(err)
+    if (mapped) throw mapped
+    logServerError('auth/bumpAuthSessionVersion', err)
+    throw internalHttpError(err)
+  }
+}
+
 /**
  * Ligne login (users ⋈ pharmacies). Tests uniquement.
  * @typedef {{

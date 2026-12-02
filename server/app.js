@@ -7,6 +7,7 @@ import {
   AuthError,
   TOKEN_COOKIE,
   authenticateUser,
+  bumpAuthSessionVersion,
   getAuthCookieOptions,
   getUserProfile,
   readBearerToken,
@@ -353,6 +354,29 @@ app.post('/api/auth/register', async (c) => {
 })
 
 app.post('/api/auth/logout', async (c) => {
+  // Option A : révocation globale via session_version avant suppression cookie.
+  // userId uniquement depuis resolveAuthSession (jamais depuis le body client).
+  const bearer = readBearerToken(c.req.header('Authorization'))
+  const cookieToken = getCookie(c, TOKEN_COOKIE)
+  const token = resolveSessionToken(cookieToken, bearer)
+
+  try {
+    const session = await resolveAuthSession(token)
+    if (session) {
+      const bumped = await bumpAuthSessionVersion(session.userId)
+      if (!bumped) {
+        return respondError(
+          c,
+          new AuthError('Révocation de session impossible', 500),
+          'api/auth/logout',
+        )
+      }
+    }
+  } catch (err) {
+    // Fail-closed : ne pas confirmer le logout ni effacer le cookie.
+    return respondError(c, err, 'api/auth/logout')
+  }
+
   deleteCookie(c, TOKEN_COOKIE, getAuthCookieOptions(isProd))
   return c.json({ ok: true })
 })
