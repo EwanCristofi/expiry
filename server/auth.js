@@ -15,7 +15,10 @@ import {
   comparePasswordWithBcrypt,
   hashPasswordWithBcrypt,
 } from './passwordLimit.js'
-import { isPlatformAdmin } from './platformAdmin.js'
+import {
+  isPlatformAdmin,
+  isReservedPlatformAdminEmail,
+} from './platformAdmin.js'
 import { generateResetTokenPair, hashResetToken } from './resetToken.js'
 import { parseValidSiret } from './siret.js'
 
@@ -525,6 +528,9 @@ export async function registerPharmacy(input) {
       'Nom de pharmacie, email et mot de passe obligatoires',
       400,
     )
+  }
+  if (isReservedPlatformAdminEmail(normalized)) {
+    throw publicAuthError('Cet email est déjà utilisé', 409)
   }
   const password = assertPasswordUtf8ByteLimit(rawPassword)
   if (password.length < 8) {

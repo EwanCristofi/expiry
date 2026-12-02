@@ -1,9 +1,13 @@
 /**
  * Identification admin plateforme (ADMIN_EMAIL / ADMIN_USER_ID).
+ * Réservation ADMIN_EMAIL à la création de compte.
  */
 import assert from 'node:assert/strict'
 import { describe, it, beforeEach, after } from 'node:test'
-import { isPlatformAdmin } from './platformAdmin.js'
+import {
+  isPlatformAdmin,
+  isReservedPlatformAdminEmail,
+} from './platformAdmin.js'
 
 const ORIGINAL = {
   ADMIN_EMAIL: process.env.ADMIN_EMAIL,
@@ -85,5 +89,46 @@ describe('isPlatformAdmin', () => {
       appSrc,
       /export function isPlatformAdmin|function isPlatformAdmin\(/,
     )
+  })
+
+  it('isPlatformAdmin : logique OU inchangée (ID ou email)', () => {
+    process.env.ADMIN_USER_ID = '11111111-1111-4111-8111-111111111111'
+    process.env.ADMIN_EMAIL = 'admin@expiry.local'
+    assert.equal(
+      isPlatformAdmin({
+        userId: '11111111-1111-4111-8111-111111111111',
+        email: 'other@expiry.local',
+      }),
+      true,
+    )
+    assert.equal(
+      isPlatformAdmin({
+        userId: '22222222-2222-4222-8222-222222222222',
+        email: 'admin@expiry.local',
+      }),
+      true,
+    )
+  })
+})
+
+describe('isReservedPlatformAdminEmail', () => {
+  it('false si ADMIN_EMAIL absent ou vide', () => {
+    assert.equal(isReservedPlatformAdminEmail('admin@expiry.local'), false)
+    process.env.ADMIN_EMAIL = '   '
+    assert.equal(isReservedPlatformAdminEmail('admin@expiry.local'), false)
+  })
+
+  it('true si email normalisé = ADMIN_EMAIL (casse / espaces)', () => {
+    process.env.ADMIN_EMAIL = 'Admin@Expiry.local'
+    assert.equal(
+      isReservedPlatformAdminEmail(' admin@expiry.local '),
+      true,
+    )
+    assert.equal(isReservedPlatformAdminEmail('ADMIN@EXPIRY.LOCAL'), true)
+  })
+
+  it('false pour une adresse ordinaire', () => {
+    process.env.ADMIN_EMAIL = 'admin@expiry.local'
+    assert.equal(isReservedPlatformAdminEmail('other@expiry.local'), false)
   })
 })

@@ -3,8 +3,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
+import { normalizeEmail } from '../server/normalizeEmail.js'
 import { hashPasswordWithBcrypt } from '../server/passwordLimit.js'
 import { CliSafeError, logCliFailure } from './cliSafeError.js'
+import { assertSeedAdminEmailAllowed } from './seedAdminEmailGuard.js'
 
 const SCRIPT = 'migrateMultiTenant'
 
@@ -23,7 +25,9 @@ if (!dbUrl) {
   process.exit(1)
 }
 
-const seedEmail = (process.env.SEED_ADMIN_EMAIL || 'admin@demo.local').toLowerCase()
+const seedEmail = normalizeEmail(
+  process.env.SEED_ADMIN_EMAIL || 'admin@demo.local',
+)
 const seedPassword = process.env.SEED_ADMIN_PASSWORD || 'demo-admin-change-me'
 const seedNom = process.env.SEED_ADMIN_NOM || 'Admin Demo'
 
@@ -91,6 +95,7 @@ async function migrate() {
   }
 
   console.log('⏳ Seed utilisateur admin DEMO…')
+  assertSeedAdminEmailAllowed(seedEmail)
   const pharmacies = await sql`
     SELECT id FROM pharmacies WHERE code_client = 'DEMO' LIMIT 1
   `

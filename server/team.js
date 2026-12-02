@@ -6,7 +6,10 @@ import {
   assertPasswordUtf8ByteLimit,
   hashPasswordWithBcrypt,
 } from './passwordLimit.js'
-import { isPlatformAdmin } from './platformAdmin.js'
+import {
+  isPlatformAdmin,
+  isReservedPlatformAdminEmail,
+} from './platformAdmin.js'
 import { requireAuditUuid } from './securityAudit.js'
 import { requireStrictBoolean } from './strictBoolean.js'
 
@@ -194,6 +197,9 @@ export async function createTeamMember(pharmacyId, actorUserId, input) {
 
   if (!email || !nom) {
     throw publicAuthError('Email et nom obligatoires', 400)
+  }
+  if (isReservedPlatformAdminEmail(email)) {
+    throw publicAuthError('Cet email est déjà utilisé', 409)
   }
   let password
   if (rawPassword == null || rawPassword === '') {

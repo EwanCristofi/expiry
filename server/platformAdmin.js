@@ -1,3 +1,5 @@
+import { normalizeEmail } from './normalizeEmail.js'
+
 /**
  * Admin plateforme Expiry (pas le rôle `admin` d’une officine).
  * Configuré via ADMIN_EMAIL et/ou ADMIN_USER_ID.
@@ -23,4 +25,20 @@ export function isPlatformAdmin(session, env = process.env) {
     return true
   }
   return false
+}
+
+/**
+ * Adresse réservée à l’admin plateforme : interdite à l’inscription / création d’équipe.
+ * Ne modifie pas {@link isPlatformAdmin}.
+ *
+ * @param {unknown} email
+ * @param {NodeJS.ProcessEnv} [env=process.env]
+ * @returns {boolean}
+ */
+export function isReservedPlatformAdminEmail(email, env = process.env) {
+  const adminEmail = String(env.ADMIN_EMAIL || '')
+    .trim()
+    .toLowerCase()
+  if (!adminEmail) return false
+  return normalizeEmail(email) === adminEmail
 }
