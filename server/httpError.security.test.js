@@ -465,7 +465,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
       await assert.rejects(
         () =>
           saveScan(PHARMACY_ID, {
-            gtin: '3400930000000',
+            gtin: '3400930000007',
             datePeremption: '01/01/2027',
             zoneId: 1,
           }),
@@ -502,7 +502,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
       await assert.rejects(
         () =>
           saveScan(PHARMACY_ID, {
-            gtin: '3400930000000',
+            gtin: '3400930000007',
             datePeremption: '2027-01-01',
             zoneId: 1,
           }),
@@ -864,7 +864,8 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
       },
     })
     const res = await app.request(
-      'http://localhost/api/products/resolve?code=3400930000000',
+      // GTIN valide (clé Mod-10) pour atteindre le SQL mocké en erreur.
+      'http://localhost/api/products/resolve?code=3400930000007',
       { headers },
     )
     assert.equal(res.status, 500)

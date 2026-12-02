@@ -1,6 +1,10 @@
+import { publicHttpError } from './httpError.js'
+
 /**
  * Normalisation email partagée (auth + rate limiting).
  * Comportement historique : trim + lower-case, sans autre transformation.
+ * Ne valide ni le type ni le format — utiliser {@link parseRequiredEmail}
+ * pour les écritures (inscription, équipe).
  *
  * @param {unknown} email
  * @returns {string}
@@ -45,4 +49,26 @@ export function isValidEmailFormat(email) {
   if (!/^[a-z0-9.-]+$/.test(domain)) return false
 
   return true
+}
+
+/**
+ * FAIL-02 — Email obligatoire pour écritures (register / team).
+ * Exige une string, normalise (trim + lower-case), puis {@link isValidEmailFormat}.
+ * Ne coerce jamais tableaux, objets, nombres ou booléens.
+ *
+ * @param {unknown} email
+ * @returns {string} email normalisé
+ */
+export function parseRequiredEmail(email) {
+  if (typeof email !== 'string') {
+    throw publicHttpError('Adresse e-mail invalide', 400)
+  }
+  const normalized = normalizeEmail(email)
+  if (!normalized) {
+    throw publicHttpError('Email obligatoire', 400)
+  }
+  if (!isValidEmailFormat(normalized)) {
+    throw publicHttpError('Adresse e-mail invalide', 400)
+  }
+  return normalized
 }

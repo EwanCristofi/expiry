@@ -296,7 +296,7 @@ describe('F-04 — nomManuel (saveScan) : facultatif, strict si présent', () =>
   afterEach(() => setProductLogicDbForTests(null))
 
   const base = {
-    gtin: '3400930000000',
+    gtin: '3400930000007',
     nomProduit: 'Produit test',
     datePeremption: DATE,
     zoneId: ZONE_ID,

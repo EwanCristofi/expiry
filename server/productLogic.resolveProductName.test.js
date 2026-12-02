@@ -11,7 +11,7 @@ import {
 const PHARMACY_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const PHARMACY_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 
-const CIP13 = '3400930000000'
+const CIP13 = '3400930000007'
 const GTIN_PARA = '3760123456789'
 const UNKNOWN = '9999999999999'
 

@@ -19,6 +19,7 @@ import {
 } from './auth.js'
 import {
   normalizePharmacyStatus,
+  parsePharmacyWriteStatus,
   setAdminSqlFactoryForTests,
   updatePharmacyStatus,
 } from './admin.js'
@@ -399,9 +400,10 @@ describe('admin pharmacy suspend — contrats source', () => {
       appSrc,
       /app\.patch\(\s*'\/api\/admin\/pharmacies\/:id\/status',\s*requireAuth,\s*requirePlatformAdmin/,
     )
+    assert.match(appSrc, /requireAuditUuid\(\s*c\.req\.param\('id'\),\s*'pharmacy_id'\s*\)/)
     assert.match(
       appSrc,
-      /updatePharmacyStatus\(\s*c\.req\.param\('id'\),\s*body\?\.status,\s*auth\.userId,/,
+      /updatePharmacyStatus\(\s*pharmacyId,\s*body\?\.status,\s*auth\.userId,/,
     )
     const dashIdx = appSrc.indexOf("'/api/admin/dashboard'")
     const statusIdx = appSrc.indexOf("'/api/admin/pharmacies/:id/status'")
@@ -543,6 +545,169 @@ describe('updatePharmacyStatus — suspension / réactivation', () => {
     )
     assert.equal(pharmacies.get(PHARMACY_A).status, 'ACTIVE')
     assert.equal(calls.length, 0)
+  })
+
+  describe('FAIL-01 — parsePharmacyWriteStatus / écriture stricte', () => {
+    it('ACTIVE accepté (écriture + parseur)', async () => {
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      assert.equal(parsePharmacyWriteStatus('ACTIVE'), 'ACTIVE')
+      const result = await updatePharmacyStatus(
+        PHARMACY_A,
+        'ACTIVE',
+        USER_PLATFORM,
+      )
+      assert.equal(result.status, 'ACTIVE')
+      assert.equal(pharmacies.get(PHARMACY_A).status, 'ACTIVE')
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0][2], 'ACTIVE')
+    })
+
+    it('SUSPENDED accepté (écriture + parseur)', async () => {
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      assert.equal(parsePharmacyWriteStatus('SUSPENDED'), 'SUSPENDED')
+      const result = await updatePharmacyStatus(
+        PHARMACY_A,
+        'SUSPENDED',
+        USER_PLATFORM,
+      )
+      assert.equal(result.status, 'SUSPENDED')
+      assert.equal(pharmacies.get(PHARMACY_A).status, 'SUSPENDED')
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0][2], 'SUSPENDED')
+    })
+
+    it('BOGUS refusé en 400 sans écriture SQL', async () => {
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      await assert.rejects(
+        () =>
+          updatePharmacyStatus(
+            PHARMACY_A,
+            /** @type {any} */ ('BOGUS'),
+            USER_PLATFORM,
+          ),
+        (err) => {
+          assert.equal(err.status, 400)
+          assert.equal(err.expose, true)
+          assert.match(String(err.message), /Statut invalide/)
+          return true
+        },
+      )
+      assert.equal(calls.length, 0)
+    })
+
+    it('chaîne vide refusée en 400 sans écriture SQL', async () => {
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      await assert.rejects(
+        () =>
+          updatePharmacyStatus(PHARMACY_A, /** @type {any} */ (''), USER_PLATFORM),
+        (err) => {
+          assert.equal(err.status, 400)
+          assert.match(String(err.message), /Statut invalide/)
+          return true
+        },
+      )
+      assert.equal(calls.length, 0)
+    })
+
+    it('valeur numérique refusée en 400 sans écriture SQL', async () => {
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      await assert.rejects(
+        () =>
+          updatePharmacyStatus(PHARMACY_A, /** @type {any} */ (1), USER_PLATFORM),
+        (err) => {
+          assert.equal(err.status, 400)
+          assert.match(String(err.message), /Statut invalide/)
+          return true
+        },
+      )
+      assert.equal(calls.length, 0)
+    })
+
+    it('null refusé en 400 sans écriture SQL', async () => {
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      await assert.rejects(
+        () =>
+          updatePharmacyStatus(
+            PHARMACY_A,
+            /** @type {any} */ (null),
+            USER_PLATFORM,
+          ),
+        (err) => {
+          assert.equal(err.status, 400)
+          assert.match(String(err.message), /Statut invalide/)
+          return true
+        },
+      )
+      assert.equal(calls.length, 0)
+    })
+
+    it('pharmacie SUSPENDED non réactivée par une valeur invalide', async () => {
+      pharmacies.get(PHARMACY_A).status = 'SUSPENDED'
+      /** @type {unknown[][]} */
+      const calls = []
+      setAdminSqlFactoryForTests(() =>
+        createLockingAdminSql(pharmacies, users, { calls }),
+      )
+      await assert.rejects(
+        () =>
+          updatePharmacyStatus(
+            PHARMACY_A,
+            /** @type {any} */ ('actve'),
+            USER_PLATFORM,
+          ),
+        (err) => {
+          assert.equal(err.status, 400)
+          assert.match(String(err.message), /Statut invalide/)
+          return true
+        },
+      )
+      assert.equal(pharmacies.get(PHARMACY_A).status, 'SUSPENDED')
+      assert.equal(calls.length, 0)
+    })
+
+    it('casse différente / espaces refusés (pas de coercion lecture)', () => {
+      assert.throws(
+        () => parsePharmacyWriteStatus('active'),
+        (err) => {
+          assert.equal(err.status, 400)
+          return true
+        },
+      )
+      assert.throws(
+        () => parsePharmacyWriteStatus(' SUSPENDED '),
+        (err) => {
+          assert.equal(err.status, 400)
+          return true
+        },
+      )
+      // Lecture : comportement historique inchangé.
+      assert.equal(normalizePharmacyStatus('bogus'), 'ACTIVE')
+      assert.equal(normalizePharmacyStatus('active'), 'ACTIVE')
+    })
   })
 
   it('acteur toujours celui passé au service (jamais dérivé du statut body)', async () => {
@@ -750,10 +915,20 @@ describe('suspension → JWT / login / admin', () => {
   it('getAdminDashboard / normalizePharmacyStatus inchangés (pas de régression API)', () => {
     assert.match(adminSrc, /export async function getAdminDashboard/)
     assert.match(adminSrc, /export function normalizePharmacyStatus/)
+    assert.match(adminSrc, /export function parsePharmacyWriteStatus/)
     assert.match(adminSrc, /pharmacies_active_7d/)
     assert.match(adminSrc, /public\.admin_dashboard_snapshot\(/)
     assert.equal(normalizePharmacyStatus('trial'), 'TRIAL')
     assert.equal(normalizePharmacyStatus('active'), 'ACTIVE')
     assert.equal(normalizePharmacyStatus('suspended'), 'SUSPENDED')
+    // Écriture : ne doit plus passer par normalizePharmacyStatus.
+    assert.match(
+      adminSrc,
+      /const status = parsePharmacyWriteStatus\(nextStatus\)/,
+    )
+    assert.doesNotMatch(
+      adminSrc,
+      /updatePharmacyStatus[\s\S]*?normalizePharmacyStatus\(nextStatus\)/,
+    )
   })
 })

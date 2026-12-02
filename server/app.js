@@ -35,19 +35,19 @@ import {
   bulkCreateZones,
   cleanupExpiredScans,
   createZone,
-  deleteScan,
-  deleteZone,
-  listExpiryChecks,
-  listExpiryCheckZoneStats,
+  deleteScan as deleteScanImported,
+  deleteZone as deleteZoneImported,
+  listExpiryChecks as listExpiryChecksImported,
+  listExpiryCheckZoneStats as listExpiryCheckZoneStatsImported,
   listLaboratoires,
   listZones,
-  renameZone,
+  renameZone as renameZoneImported,
   resetAllZonesVerified,
-  resolveProductName,
+  resolveProductName as resolveProductNameImported,
   saveScan,
-  searchScans,
-  setScanVerified,
-  setZoneVerified,
+  searchScans as searchScansImported,
+  setScanVerified as setScanVerifiedImported,
+  setZoneVerified as setZoneVerifiedImported,
 } from './productLogic.js'
 import {
   createTeamMember,
@@ -55,8 +55,26 @@ import {
   listTeamMembers,
   updateTeamMember,
 } from './team.js'
-import { getAdminDashboard, updatePharmacyStatus } from './admin.js'
+import {
+  getAdminDashboard,
+  updatePharmacyStatus as updatePharmacyStatusImported,
+} from './admin.js'
 import { isPlatformAdmin } from './platformAdmin.js'
+import {
+  parseOptionalExpiryStatusQuery,
+  parseRequiredExpiryMonthQuery,
+  parseRequiredExpiryYearQuery,
+} from './parseExpiryChecksQuery.js'
+import {
+  parseOptionalZoneIdQuery,
+  parseRequiredPositiveIntPath,
+} from './parseOptionalZoneIdQuery.js'
+import {
+  parseOptionalLaboratoireQuery,
+  parseOptionalResolveCodeQuery,
+  parseOptionalSearchQuery,
+} from './parseSearchQueryBounds.js'
+import { requireAuditUuid } from './securityAudit.js'
 import {
   readOptionalStrictBoolean,
   readRequiredStrictBoolean,
@@ -65,6 +83,88 @@ import {
 import { getPharmacyTrial } from './trial.js'
 
 export { isPlatformAdmin } from './platformAdmin.js'
+
+/** @type {typeof searchScansImported} */
+let searchScans = searchScansImported
+/** @type {typeof listExpiryChecksImported} */
+let listExpiryChecks = listExpiryChecksImported
+/** @type {typeof listExpiryCheckZoneStatsImported} */
+let listExpiryCheckZoneStats = listExpiryCheckZoneStatsImported
+/** @type {typeof resolveProductNameImported} */
+let resolveProductName = resolveProductNameImported
+/** @type {typeof renameZoneImported} */
+let renameZone = renameZoneImported
+/** @type {typeof setZoneVerifiedImported} */
+let setZoneVerified = setZoneVerifiedImported
+/** @type {typeof deleteZoneImported} */
+let deleteZone = deleteZoneImported
+/** @type {typeof setScanVerifiedImported} */
+let setScanVerified = setScanVerifiedImported
+/** @type {typeof deleteScanImported} */
+let deleteScan = deleteScanImported
+/** @type {typeof updatePharmacyStatusImported} */
+let updatePharmacyStatus = updatePharmacyStatusImported
+
+/**
+ * PARTIAL-03…06 — Remplace les fns métier pour tests HTTP.
+ * @param {{
+ *   searchScans?: typeof searchScansImported,
+ *   listExpiryChecks?: typeof listExpiryChecksImported,
+ *   listExpiryCheckZoneStats?: typeof listExpiryCheckZoneStatsImported,
+ *   resolveProductName?: typeof resolveProductNameImported,
+ *   renameZone?: typeof renameZoneImported,
+ *   setZoneVerified?: typeof setZoneVerifiedImported,
+ *   deleteZone?: typeof deleteZoneImported,
+ *   setScanVerified?: typeof setScanVerifiedImported,
+ *   deleteScan?: typeof deleteScanImported,
+ *   updatePharmacyStatus?: typeof updatePharmacyStatusImported,
+ * } | null} overrides
+ */
+export function setZoneIdQueryRouteFnsForTests(overrides) {
+  if (overrides == null) {
+    searchScans = searchScansImported
+    listExpiryChecks = listExpiryChecksImported
+    listExpiryCheckZoneStats = listExpiryCheckZoneStatsImported
+    resolveProductName = resolveProductNameImported
+    renameZone = renameZoneImported
+    setZoneVerified = setZoneVerifiedImported
+    deleteZone = deleteZoneImported
+    setScanVerified = setScanVerifiedImported
+    deleteScan = deleteScanImported
+    updatePharmacyStatus = updatePharmacyStatusImported
+    return
+  }
+  if (overrides.searchScans !== undefined) {
+    searchScans = overrides.searchScans
+  }
+  if (overrides.listExpiryChecks !== undefined) {
+    listExpiryChecks = overrides.listExpiryChecks
+  }
+  if (overrides.listExpiryCheckZoneStats !== undefined) {
+    listExpiryCheckZoneStats = overrides.listExpiryCheckZoneStats
+  }
+  if (overrides.resolveProductName !== undefined) {
+    resolveProductName = overrides.resolveProductName
+  }
+  if (overrides.renameZone !== undefined) {
+    renameZone = overrides.renameZone
+  }
+  if (overrides.setZoneVerified !== undefined) {
+    setZoneVerified = overrides.setZoneVerified
+  }
+  if (overrides.deleteZone !== undefined) {
+    deleteZone = overrides.deleteZone
+  }
+  if (overrides.setScanVerified !== undefined) {
+    setScanVerified = overrides.setScanVerified
+  }
+  if (overrides.deleteScan !== undefined) {
+    deleteScan = overrides.deleteScan
+  }
+  if (overrides.updatePharmacyStatus !== undefined) {
+    updatePharmacyStatus = overrides.updatePharmacyStatus
+  }
+}
 
 const app = new Hono()
 const isProd = process.env.NODE_ENV === 'production'
@@ -442,8 +542,10 @@ app.patch(
     try {
       const auth = c.get('auth')
       const body = await c.req.json()
+      // PARTIAL-06 — UUID pharmacie avant DEFINER / SQL.
+      const pharmacyId = requireAuditUuid(c.req.param('id'), 'pharmacy_id')
       const pharmacy = await updatePharmacyStatus(
-        c.req.param('id'),
+        pharmacyId,
         body?.status,
         auth.userId,
       )
@@ -457,7 +559,7 @@ app.patch(
 app.get('/api/products/resolve', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const code = c.req.query('code')
+    const code = parseOptionalResolveCodeQuery(c.req.query('code'))
     const resolved = await resolveProductName(code, auth.pharmacyId)
     return c.json({ product: resolved })
   } catch (err) {
@@ -501,7 +603,7 @@ app.post('/api/zones/bulk', requireAuth, requireActiveTrial, async (c) => {
 app.patch('/api/zones/:id', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const id = Number(c.req.param('id'))
+    const id = parseRequiredPositiveIntPath(c.req.param('id'))
     const body = await c.req.json()
     const zone = await renameZone(
       auth.pharmacyId,
@@ -521,7 +623,7 @@ app.patch(
   async (c) => {
     try {
       const auth = c.get('auth')
-      const id = Number(c.req.param('id'))
+      const id = parseRequiredPositiveIntPath(c.req.param('id'))
       const body = await c.req.json()
       const isVerified = readRequiredStrictBoolean(body, [
         'is_verified',
@@ -553,7 +655,7 @@ app.post(
 app.delete('/api/zones/:id', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const id = Number(c.req.param('id'))
+    const id = parseRequiredPositiveIntPath(c.req.param('id'))
     await deleteZone(auth.pharmacyId, id)
     return c.json({ ok: true })
   } catch (err) {
@@ -564,17 +666,13 @@ app.delete('/api/zones/:id', requireAuth, requireActiveTrial, async (c) => {
 app.get('/api/scans/search', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const q = c.req.query('q') || ''
-    const zoneRaw = c.req.query('zoneId')
-    const zoneId =
-      zoneRaw == null || zoneRaw === '' || zoneRaw === 'all'
-        ? null
-        : Number(zoneRaw)
-    const laboratoire = c.req.query('laboratoire') || ''
+    const q = parseOptionalSearchQuery(c.req.query('q'))
+    const zoneId = parseOptionalZoneIdQuery(c.req.query('zoneId'))
+    const laboratoire = parseOptionalLaboratoireQuery(c.req.query('laboratoire'))
     const limit = Number(c.req.query('limit') || 100)
     const items = await searchScans(auth.pharmacyId, {
       q,
-      zoneId: Number.isFinite(zoneId) ? zoneId : null,
+      zoneId,
       laboratoire,
       limit: Number.isFinite(limit) ? limit : 100,
     })
@@ -601,8 +699,8 @@ app.get(
   async (c) => {
     try {
       const auth = c.get('auth')
-      const year = Number(c.req.query('year'))
-      const month = Number(c.req.query('month'))
+      const year = parseRequiredExpiryYearQuery(c.req.query('year'))
+      const month = parseRequiredExpiryMonthQuery(c.req.query('month'))
       const summary = await listExpiryCheckZoneStats(auth.pharmacyId, {
         year,
         month,
@@ -617,14 +715,10 @@ app.get(
 app.get('/api/expiry-checks', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const year = Number(c.req.query('year'))
-    const month = Number(c.req.query('month'))
-    const zoneRaw = c.req.query('zoneId')
-    const zoneId =
-      zoneRaw == null || zoneRaw === '' || zoneRaw === 'all'
-        ? null
-        : Number(zoneRaw)
-    const status = c.req.query('status') || 'unverified'
+    const year = parseRequiredExpiryYearQuery(c.req.query('year'))
+    const month = parseRequiredExpiryMonthQuery(c.req.query('month'))
+    const zoneId = parseOptionalZoneIdQuery(c.req.query('zoneId'))
+    const status = parseOptionalExpiryStatusQuery(c.req.query('status'))
     const sort = c.req.query('sort') || 'date'
     const limit = c.req.query('limit')
     const offset = c.req.query('offset')
@@ -632,7 +726,7 @@ app.get('/api/expiry-checks', requireAuth, requireActiveTrial, async (c) => {
     const page = await listExpiryChecks(auth.pharmacyId, {
       year,
       month,
-      zoneId: Number.isFinite(zoneId) ? zoneId : null,
+      zoneId,
       status,
       sort,
       limit,
@@ -647,6 +741,7 @@ app.get('/api/expiry-checks', requireAuth, requireActiveTrial, async (c) => {
 app.patch('/api/scans/:id/verified', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
+    const scanId = requireAuditUuid(c.req.param('id'), 'scan_id')
     const body = await c.req.json()
     const isVerified = readRequiredStrictBoolean(body, [
       'is_verified',
@@ -654,7 +749,7 @@ app.patch('/api/scans/:id/verified', requireAuth, requireActiveTrial, async (c) 
     ])
     const result = await setScanVerified(
       auth.pharmacyId,
-      c.req.param('id'),
+      scanId,
       isVerified,
     )
     return c.json(result)
@@ -671,16 +766,27 @@ app.post('/api/scans', requireAuth, requireActiveTrial, async (c) => {
       'nomManuel',
       'nom_manuel',
     ])
-    const scan = await saveScan(auth.pharmacyId, {
+    // PARTIAL-07 — ne pas masquer null/invalide via ?? 'inconnu' :
+    // défaut uniquement si typeProduit et type_produit sont absents (saveScan).
+    /** @type {Record<string, unknown>} */
+    const scanPayload = {
       gtin: body?.gtin,
       nomProduit: body?.nomProduit ?? body?.nom_produit,
       datePeremption: body?.datePeremption ?? body?.date_peremption,
       zoneId: body?.zoneId ?? body?.zone_id,
-      typeProduit: body?.typeProduit ?? body?.type_produit ?? 'inconnu',
       // Absent → false (comportement historique) ; présent invalide → 400.
       nomManuel: nomManuelField.present ? nomManuelField.value : false,
       userId: auth.userId,
-    })
+    }
+    if (body != null && typeof body === 'object' && !Array.isArray(body)) {
+      if (Object.prototype.hasOwnProperty.call(body, 'typeProduit')) {
+        scanPayload.typeProduit = body.typeProduit
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'type_produit')) {
+        scanPayload.type_produit = body.type_produit
+      }
+    }
+    const scan = await saveScan(auth.pharmacyId, scanPayload)
     return c.json({ ok: true, scan }, 201)
   } catch (err) {
     return respondError(c, err, 'api/scans POST')
@@ -690,7 +796,8 @@ app.post('/api/scans', requireAuth, requireActiveTrial, async (c) => {
 app.delete('/api/scans/:id', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const result = await deleteScan(auth.pharmacyId, c.req.param('id'))
+    const scanId = requireAuditUuid(c.req.param('id'), 'scan_id')
+    const result = await deleteScan(auth.pharmacyId, scanId)
     return c.json({ ok: true, ...result })
   } catch (err) {
     return respondError(c, err, 'api/scans DELETE')

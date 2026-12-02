@@ -41,7 +41,8 @@ function isDeadlockError(err) {
 }
 
 /**
- * Normalise un statut pharmacie stocké en base.
+ * Normalise un statut pharmacie stocké en base (lecture / projection).
+ * Les valeurs inconnues deviennent `ACTIVE` — **ne pas** utiliser pour les écritures.
  * @param {unknown} value
  * @returns {PharmacyStatus}
  */
@@ -49,6 +50,20 @@ export function normalizePharmacyStatus(value) {
   const upper = String(value || '').trim().toUpperCase()
   if (STATUS_SET.has(upper)) return /** @type {PharmacyStatus} */ (upper)
   return 'ACTIVE'
+}
+
+/**
+ * FAIL-01 — Statut accepté en écriture admin uniquement.
+ * Chaînes exactes `ACTIVE` | `SUSPENDED` ; aucune coercion vers `ACTIVE`.
+ *
+ * @param {unknown} value
+ * @returns {'ACTIVE' | 'SUSPENDED'}
+ */
+export function parsePharmacyWriteStatus(value) {
+  if (value === 'ACTIVE' || value === 'SUSPENDED') {
+    return value
+  }
+  throw publicHttpError('Statut invalide (ACTIVE ou SUSPENDED)', 400)
 }
 
 /**
@@ -259,12 +274,10 @@ async function updatePharmacyStatusAtomic(pharmacyId, status, actorUserId) {
  */
 export async function updatePharmacyStatus(pharmacyId, nextStatus, actorUserId) {
   const id = String(pharmacyId || '').trim()
-  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
-  const status = normalizePharmacyStatus(nextStatus)
   if (!id) throw publicHttpError('Identifiant pharmacie manquant', 400)
-  if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
-    throw publicHttpError('Statut invalide (ACTIVE ou SUSPENDED)', 400)
-  }
+  const actor = requireAuditUuid(actorUserId, 'actor_user_id')
+  // Avant toute écriture SQL : refuse TRIAL, casse différente, null, nombres, etc.
+  const status = parsePharmacyWriteStatus(nextStatus)
 
   let lastErr
   for (let attempt = 1; attempt <= STATUS_UPDATE_MAX_ATTEMPTS; attempt += 1) {

@@ -9,7 +9,9 @@ import {
 import {
   isValidEmailFormat,
   normalizeEmail,
+  parseRequiredEmail,
 } from './normalizeEmail.js'
+import { NAME_MAX_LENGTH, parseRequiredName } from './parseRequiredName.js'
 import {
   assertPasswordUtf8ByteLimit,
   comparePasswordWithBcrypt,
@@ -26,7 +28,10 @@ export {
   EMAIL_MAX_LENGTH,
   isValidEmailFormat,
   normalizeEmail,
+  parseRequiredEmail,
 } from './normalizeEmail.js'
+
+export { NAME_MAX_LENGTH, parseRequiredName } from './parseRequiredName.js'
 
 export { hashResetToken, generateResetTokenPair } from './resetToken.js'
 export { HttpError, internalHttpError, publicHttpError } from './httpError.js'
@@ -482,12 +487,22 @@ async function defaultFindLoginUserByEmail(email) {
 }
 
 /**
- * @param {string} email
- * @param {string} password
+ * PARTIAL-01 — type + format email avant lookup (anti type-confusion / SQL inutile).
+ * Erreur générique 401 (anti-énumération) — ne pas réutiliser parseRequiredEmail (400).
+ *
+ * @param {unknown} email
+ * @param {unknown} password
  */
 export async function authenticateUser(email, password) {
+  // Pas de String() : tableaux / objets / nombres ne doivent jamais atteindre le finder.
+  if (typeof email !== 'string') {
+    throw publicAuthError('Identifiants invalides')
+  }
   const normalized = normalizeEmail(email)
-  if (!normalized || !password) {
+  if (!isValidEmailFormat(normalized)) {
+    throw publicAuthError('Identifiants invalides')
+  }
+  if (!password) {
     throw publicAuthError('Email et mot de passe obligatoires')
   }
 
@@ -555,15 +570,24 @@ export async function authenticateUser(email, password) {
  * @param {{ nom?: string, email?: string, password?: string, siret?: string }} input
  */
 export async function registerPharmacy(input) {
-  const nom = String(input?.nom ?? '').trim()
-  const normalized = normalizeEmail(input?.email)
+  // PARTIAL-02 — nom pharmacie : type / trim / non vide / max avant bcrypt et SQL.
+  const nom = parseRequiredName(input?.nom, {
+    throwError: (message) => {
+      throw publicAuthError(message, 400)
+    },
+    typeMessage: 'Le nom de pharmacie doit être une chaîne de caractères',
+    emptyMessage: 'Nom de pharmacie, email et mot de passe obligatoires',
+    tooLongMessage: `Le nom de pharmacie ne peut pas dépasser ${NAME_MAX_LENGTH} caractères`,
+  })
   const rawPassword = input?.password
   const siret = parseValidSiret(input?.siret)
 
   if (!siret) {
     throw publicAuthError('SIRET invalide (14 chiffres, contrôle Luhn)', 400)
   }
-  if (!nom || !normalized || rawPassword == null || rawPassword === '') {
+  // FAIL-02 — type / format / longueur avant toute écriture (et avant bcrypt).
+  const normalized = parseRequiredEmail(input?.email)
+  if (rawPassword == null || rawPassword === '') {
     throw publicAuthError(
       'Nom de pharmacie, email et mot de passe obligatoires',
       400,

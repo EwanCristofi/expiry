@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { publicAuthError } from './auth.js'
 import { createSql } from './db.js'
 import { HttpError, internalHttpError, logServerError } from './httpError.js'
+import { parseRequiredEmail } from './normalizeEmail.js'
+import { NAME_MAX_LENGTH, parseRequiredName } from './parseRequiredName.js'
 import {
   assertPasswordUtf8ByteLimit,
   hashPasswordWithBcrypt,
@@ -188,16 +190,20 @@ export async function listTeamMembers(pharmacyId) {
 export async function createTeamMember(pharmacyId, actorUserId, input) {
   const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
   const actor = requireAuditUuid(actorUserId, 'actor_user_id')
-  const email = String(input?.email ?? '')
-    .trim()
-    .toLowerCase()
-  const nom = String(input?.nom ?? '').trim()
+  // FAIL-02 — type / format / longueur avant bcrypt et SQL.
+  const email = parseRequiredEmail(input?.email)
+  // PARTIAL-02 — nom membre : type / trim / non vide / max avant bcrypt et SQL.
+  const nom = parseRequiredName(input?.nom, {
+    throwError: (message) => {
+      throw publicAuthError(message, 400)
+    },
+    typeMessage: 'Le nom doit être une chaîne de caractères',
+    emptyMessage: 'Email et nom obligatoires',
+    tooLongMessage: `Le nom ne peut pas dépasser ${NAME_MAX_LENGTH} caractères`,
+  })
   const role = normalizeRole(input?.role)
   const rawPassword = input?.password
 
-  if (!email || !nom) {
-    throw publicAuthError('Email et nom obligatoires', 400)
-  }
   if (isReservedPlatformAdminEmail(email)) {
     throw publicAuthError('Cet email est déjà utilisé', 409)
   }
@@ -414,9 +420,18 @@ export async function updateTeamMember(
     return setTeamMemberActive(pharmacy, actor, target, input.is_active)
   }
 
-  const nextNom = hasNomUpdate ? String(input.nom).trim() : null
-  if (hasNomUpdate && !nextNom) {
-    throw publicAuthError('Le nom est obligatoire', 400)
+  // PARTIAL-02 — si `nom` est fourni : valider avant toute lecture/écriture SQL.
+  /** @type {string | null} */
+  let nextNom = null
+  if (hasNomUpdate) {
+    nextNom = parseRequiredName(input.nom, {
+      throwError: (message) => {
+        throw publicAuthError(message, 400)
+      },
+      typeMessage: 'Le nom doit être une chaîne de caractères',
+      emptyMessage: 'Le nom est obligatoire',
+      tooLongMessage: `Le nom ne peut pas dépasser ${NAME_MAX_LENGTH} caractères`,
+    })
   }
 
   /** @type {'admin' | 'staff' | null} */

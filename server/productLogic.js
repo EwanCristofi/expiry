@@ -7,13 +7,40 @@ import { sql, withPharmacy } from './db.js'
 import { fixMojibake } from './encoding.js'
 import { HttpError, publicHttpError } from './httpError.js'
 import {
+  GTIN_PATTERN,
+  hasValidGtinCheckDigit,
+} from './gtinCheckDigit.js'
+import {
   PARAPHARMA_REF_MONTHLY_QUOTA,
   normalizeParapharmaRefStatus,
 } from './parapharmaRefQuota.js'
 import { requireStrictBoolean } from './strictBoolean.js'
 
-const GTIN_PATTERN = /^(?:\d{8}|\d{12}|\d{13}|\d{14})$/
 const NOM_PRODUIT_MAX_LENGTH = 255
+
+/** FAIL-03 — Message public pour date de péremption illisible / impossible. */
+export const SCAN_EXPIRY_DATE_INVALID_MESSAGE =
+  'Date de péremption invalide (attendu AAAA-MM-JJ)'
+
+/** FAIL-04 — Message public pour chiffre de contrôle GS1 Mod-10 incorrect. */
+export const SCAN_GTIN_CHECK_DIGIT_INVALID_MESSAGE =
+  'Code GTIN invalide (chiffre de contrôle incorrect)'
+
+/** PARTIAL-07 — zoneId body (nombre JSON entier positif sûr). */
+export const SCAN_ZONE_ID_INVALID_MESSAGE = 'Identifiant de zone invalide'
+
+/** PARTIAL-07 — typeProduit / type_produit allowlist. */
+export const SCAN_TYPE_PRODUIT_INVALID_MESSAGE = 'Type de produit invalide'
+
+/** @type {readonly ['medicament', 'parapharma', 'parapharmacie', 'inconnu']} */
+export const SCAN_TYPE_PRODUIT_ALLOWED = Object.freeze([
+  'medicament',
+  'parapharma',
+  'parapharmacie',
+  'inconnu',
+])
+
+const SCAN_TYPE_PRODUIT_SET = new Set(SCAN_TYPE_PRODUIT_ALLOWED)
 
 /** F-02 — Limites strictes de l'import groupé de zones. */
 export const BULK_ZONES_MAX_COUNT = 200
@@ -104,6 +131,9 @@ function normalizeScanGtin(gtin) {
       400,
     )
   }
+  if (!hasValidGtinCheckDigit(normalized)) {
+    throw publicHttpError(SCAN_GTIN_CHECK_DIGIT_INVALID_MESSAGE, 400)
+  }
   return normalized
 }
 
@@ -129,6 +159,77 @@ function normalizeScanNomProduit(nomProduit) {
     )
   }
   return { absent: false, value }
+}
+
+/**
+ * FAIL-03 — Date de péremption `YYYY-MM-DD` calendairement réelle.
+ * Parse composants numériques + round-trip `Date.UTC` (pas `new Date(string)`,
+ * qui peut normaliser des dates impossibles).
+ *
+ * @param {unknown} value
+ * @returns {string} date normalisée (trim) `YYYY-MM-DD`
+ */
+export function parseScanExpiryDate(value) {
+  if (value == null || value === '') {
+    throw publicHttpError('GTIN et date de péremption obligatoires', 400)
+  }
+  if (typeof value !== 'string') {
+    throw publicHttpError(SCAN_EXPIRY_DATE_INVALID_MESSAGE, 400)
+  }
+  const trimmed = value.trim()
+  if (!trimmed) {
+    throw publicHttpError('GTIN et date de péremption obligatoires', 400)
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    throw publicHttpError(SCAN_EXPIRY_DATE_INVALID_MESSAGE, 400)
+  }
+
+  const year = Number(trimmed.slice(0, 4))
+  const month = Number(trimmed.slice(5, 7))
+  const day = Number(trimmed.slice(8, 10))
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day)
+  ) {
+    throw publicHttpError(SCAN_EXPIRY_DATE_INVALID_MESSAGE, 400)
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    throw publicHttpError(SCAN_EXPIRY_DATE_INVALID_MESSAGE, 400)
+  }
+
+  // Date.UTC normalise les jours hors mois ; le round-trip les refuse.
+  const utc = new Date(Date.UTC(year, month - 1, day))
+  if (
+    utc.getUTCFullYear() !== year ||
+    utc.getUTCMonth() !== month - 1 ||
+    utc.getUTCDate() !== day
+  ) {
+    throw publicHttpError(SCAN_EXPIRY_DATE_INVALID_MESSAGE, 400)
+  }
+
+  return trimmed
+}
+
+/**
+ * Code SQLSTATE PostgreSQL éventuel (err.code ou err.cause.code).
+ * @param {unknown} err
+ * @returns {string | undefined}
+ */
+function readPgSqlState(err) {
+  if (err == null || typeof err !== 'object') return undefined
+  const direct = /** @type {{ code?: unknown }} */ (err).code
+  if (typeof direct === 'string' && /^[0-9A-Z]{5}$/i.test(direct)) {
+    return direct.toUpperCase()
+  }
+  const cause = /** @type {{ cause?: unknown }} */ (err).cause
+  if (cause && typeof cause === 'object') {
+    const nested = /** @type {{ code?: unknown }} */ (cause).code
+    if (typeof nested === 'string' && /^[0-9A-Z]{5}$/i.test(nested)) {
+      return nested.toUpperCase()
+    }
+  }
+  return undefined
 }
 
 /**
@@ -765,32 +866,88 @@ export async function setScanVerified(pharmacyId, scanId, isVerified) {
   }
 }
 
-export async function saveScan(
-  pharmacyId,
-  {
+/**
+ * PARTIAL-07 — `zoneId` body : nombre JSON, entier sûr, strictement positif.
+ * Pas de coercition string→number.
+ * @param {unknown} zoneId
+ * @returns {number}
+ */
+export function requireScanZoneId(zoneId) {
+  if (zoneId === undefined || zoneId === null) {
+    throw publicHttpError(
+      'Sélectionnez une zone de stockage avant d’enregistrer',
+      400,
+    )
+  }
+  if (
+    typeof zoneId !== 'number' ||
+    !Number.isSafeInteger(zoneId) ||
+    zoneId < 1
+  ) {
+    throw publicHttpError(SCAN_ZONE_ID_INVALID_MESSAGE, 400)
+  }
+  return zoneId
+}
+
+/**
+ * PARTIAL-07 — Résout `typeProduit` / `type_produit`.
+ * Défaut `inconnu` uniquement si les deux clés sont absentes.
+ * Priorité : `typeProduit` si la clé est présente, sinon `type_produit`.
+ * Pas de fallback silencieux si la clé prioritaire vaut `null` / invalide.
+ *
+ * @param {Record<string, unknown> | null | undefined} payload
+ * @returns {'medicament' | 'parapharma' | 'parapharmacie' | 'inconnu'}
+ */
+export function resolveScanTypeProduit(payload) {
+  const src =
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? payload
+      : {}
+  const hasCamel = Object.prototype.hasOwnProperty.call(src, 'typeProduit')
+  const hasSnake = Object.prototype.hasOwnProperty.call(src, 'type_produit')
+  if (!hasCamel && !hasSnake) {
+    return 'inconnu'
+  }
+  const raw = hasCamel ? src.typeProduit : src.type_produit
+  if (typeof raw !== 'string' || !SCAN_TYPE_PRODUIT_SET.has(raw)) {
+    throw publicHttpError(SCAN_TYPE_PRODUIT_INVALID_MESSAGE, 400)
+  }
+  return /** @type {'medicament' | 'parapharma' | 'parapharmacie' | 'inconnu'} */ (
+    raw
+  )
+}
+
+/**
+ * @param {string} pharmacyId
+ * @param {{
+ *   gtin?: unknown,
+ *   nomProduit?: unknown,
+ *   datePeremption?: unknown,
+ *   zoneId?: unknown,
+ *   typeProduit?: unknown,
+ *   type_produit?: unknown,
+ *   nomManuel?: unknown,
+ *   userId?: unknown,
+ * }} [options]
+ */
+export async function saveScan(pharmacyId, options = {}) {
+  const {
     gtin,
     nomProduit,
     datePeremption,
     zoneId,
-    typeProduit = 'inconnu',
     nomManuel,
     userId = null,
-  },
-) {
+  } = options
+
   const normalizedGtin = normalizeScanGtin(gtin)
   const normalizedNom = normalizeScanNomProduit(nomProduit)
+  // FAIL-03 — calendrier avant toute requête SQL de scan.
+  const date = parseScanExpiryDate(datePeremption)
+  // PARTIAL-07 — zoneId / typeProduit avant withPharmacy / SQL.
+  const validatedZoneId = requireScanZoneId(zoneId)
+  const typeProduit = resolveScanTypeProduit(options)
 
-  if (!datePeremption) {
-    throw publicHttpError('GTIN et date de péremption obligatoires', 400)
-  }
-  if (!zoneId) {
-    throw publicHttpError('Sélectionnez une zone de stockage avant d’enregistrer', 400)
-  }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(datePeremption).trim())) {
-    throw publicHttpError('Date de péremption invalide (attendu AAAA-MM-JJ)', 400)
-  }
-
-  const date = String(datePeremption).trim()
   // F-04 : absent/undefined → false (défaut historique) ; sinon booléen strict.
   const isManual =
     nomManuel === undefined
@@ -815,8 +972,11 @@ export async function saveScan(
     }
   }
 
-  const [inserted] = await withPharmacyImpl(pharmacyId, [
-    sqlImpl`
+  /** @type {unknown[][]} */
+  let inserted
+  try {
+    ;[inserted] = await withPharmacyImpl(pharmacyId, [
+      sqlImpl`
       INSERT INTO scans (
         code_gtin,
         nom_produit,
@@ -830,12 +990,12 @@ export async function saveScan(
         ${normalizedGtin},
         ${nomForScan},
         ${date}::date,
-        ${zoneId},
+        ${validatedZoneId},
         1,
         ${pharmacyId}::uuid,
         ${isManual}
       WHERE EXISTS (
-        SELECT 1 FROM zones_stockage WHERE id = ${zoneId}
+        SELECT 1 FROM zones_stockage WHERE id = ${validatedZoneId}
       )
       ON CONFLICT (pharmacy_id, code_gtin, date_peremption, zone_id)
       DO UPDATE SET
@@ -849,7 +1009,15 @@ export async function saveScan(
         date_peremption::text AS date_peremption,
         quantite
     `,
-  ])
+    ])
+  } catch (err) {
+    if (err instanceof HttpError) throw err
+    // Filet local uniquement : datetime field overflow (pas un mapping global).
+    if (readPgSqlState(err) === '22008') {
+      throw publicHttpError(SCAN_EXPIRY_DATE_INVALID_MESSAGE, 400)
+    }
+    throw err
+  }
 
   if (!inserted[0]) {
     throw publicHttpError('Zone introuvable pour cette pharmacie', 400)
