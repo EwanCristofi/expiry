@@ -7,6 +7,11 @@ import { CliSafeError, logCliFailure } from './cliSafeError.js'
 
 export const CONFIRM_VALUE = 'SECURITY_AUDIT_LOGS_CLOSURE'
 export const REQUIRED_CONFIRM_ENV = 'CONFIRM'
+/** Hôte Neon staging autorisé — comparaison exacte uniquement (pas de suffixe / sous-chaîne). */
+export const ALLOWED_STAGING_HOSTNAME =
+  'ep-winter-unit-b9z0h1g3-pooler.c-7.eu-central-1.aws.neon.tech'
+/** Nom de base Neon staging autorisé — comparaison exacte uniquement. */
+export const ALLOWED_STAGING_DATABASE = 'neondb'
 const SCRIPT = 'migrateSecurityAuditLogsClosure'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -69,6 +74,26 @@ export function parseDatabaseTarget(databaseUrl) {
   }
 
   return { hostname, database }
+}
+
+/**
+ * Refuse toute cible hors Neon staging autorisé (hôte + base exacts).
+ * Aucun contournement par variable d'environnement.
+ *
+ * @param {{ hostname: string, database: string }} target
+ */
+export function assertAllowedStagingTarget(target) {
+  const hostname = String(target?.hostname ?? '')
+  const database = String(target?.database ?? '')
+  if (
+    hostname !== ALLOWED_STAGING_HOSTNAME ||
+    database !== ALLOWED_STAGING_DATABASE
+  ) {
+    throw new CliSafeError(
+      `Cible refusée : host=${hostname} database=${database} n’est pas le Neon staging autorisé (attendu host=${ALLOWED_STAGING_HOSTNAME} database=${ALLOWED_STAGING_DATABASE}). Aucune requête SQL n’a été envoyée.`,
+      { code: 'TARGET_NOT_ALLOWED', step: 'target' },
+    )
+  }
 }
 
 /**
@@ -183,6 +208,7 @@ export async function runSecurityAuditLogsClosureMigration(options = {}) {
 
   const databaseUrl = requireDatabaseUrl(env)
   const target = parseDatabaseTarget(databaseUrl)
+  assertAllowedStagingTarget(target)
 
   log('⏳ Migration security_audit_logs_closure (F09-M022)')
   log(`   Cible : host=${target.hostname} database=${target.database}`)

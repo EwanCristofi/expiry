@@ -6,14 +6,19 @@ import { describe, it } from 'node:test'
 import fs from 'node:fs'
 import { CliSafeError, formatCliFailure } from './cliSafeError.js'
 import {
+  ALLOWED_STAGING_DATABASE,
+  ALLOWED_STAGING_HOSTNAME,
   CONFIRM_VALUE,
   DEFAULT_SQL_FILE,
+  assertAllowedStagingTarget,
   parseDatabaseTarget,
   requireDatabaseUrl,
   requireMigrationConfirm,
   runSecurityAuditLogsClosureMigration,
   splitSqlStatements,
 } from './migrateSecurityAuditLogsClosure.js'
+
+const STAGING_URL = `postgresql://u:p@${ALLOWED_STAGING_HOSTNAME}/${ALLOWED_STAGING_DATABASE}`
 
 describe('migrateSecurityAuditLogsClosure — garde-fous runner', () => {
   it('exige DATABASE_URL', () => {
@@ -34,10 +39,129 @@ describe('migrateSecurityAuditLogsClosure — garde-fous runner', () => {
 
   it('parse la cible sans secrets', () => {
     const target = parseDatabaseTarget(
-      'postgresql://u:secret@ep-x.eu-central-1.aws.neon.tech/neondb',
+      `postgresql://u:secret@${ALLOWED_STAGING_HOSTNAME}/${ALLOWED_STAGING_DATABASE}`,
     )
-    assert.equal(target.hostname, 'ep-x.eu-central-1.aws.neon.tech')
+    assert.equal(target.hostname, ALLOWED_STAGING_HOSTNAME)
+    assert.equal(target.database, ALLOWED_STAGING_DATABASE)
     assert.doesNotMatch(JSON.stringify(target), /secret/)
+  })
+
+  it('hôte staging exact + base neondb acceptés', () => {
+    assert.doesNotThrow(() =>
+      assertAllowedStagingTarget({
+        hostname: ALLOWED_STAGING_HOSTNAME,
+        database: ALLOWED_STAGING_DATABASE,
+      }),
+    )
+    assert.equal(
+      ALLOWED_STAGING_HOSTNAME,
+      'ep-winter-unit-b9z0h1g3-pooler.c-7.eu-central-1.aws.neon.tech',
+    )
+    assert.equal(ALLOWED_STAGING_DATABASE, 'neondb')
+  })
+
+  it('hôte Production refusé', () => {
+    assert.throws(
+      () =>
+        assertAllowedStagingTarget({
+          hostname: 'ep-prod-example-pooler.c-7.eu-central-1.aws.neon.tech',
+          database: ALLOWED_STAGING_DATABASE,
+        }),
+      (err) => {
+        assert.ok(err instanceof CliSafeError)
+        assert.equal(err.code, 'TARGET_NOT_ALLOWED')
+        assert.match(err.message, /n’est pas le Neon staging autorisé/)
+        assert.match(err.message, /host=ep-prod-example-pooler/)
+        assert.match(err.message, /database=neondb/)
+        assert.doesNotMatch(err.message, /postgresql:\/\//)
+        return true
+      },
+    )
+  })
+
+  it('hôte similaire ou suffixe frauduleux refusé', () => {
+    assert.throws(
+      () =>
+        assertAllowedStagingTarget({
+          hostname: `${ALLOWED_STAGING_HOSTNAME}.evil`,
+          database: ALLOWED_STAGING_DATABASE,
+        }),
+      (err) => err instanceof CliSafeError && err.code === 'TARGET_NOT_ALLOWED',
+    )
+    assert.throws(
+      () =>
+        assertAllowedStagingTarget({
+          hostname: `evil.${ALLOWED_STAGING_HOSTNAME}`,
+          database: ALLOWED_STAGING_DATABASE,
+        }),
+      (err) => err instanceof CliSafeError && err.code === 'TARGET_NOT_ALLOWED',
+    )
+    assert.throws(
+      () =>
+        assertAllowedStagingTarget({
+          hostname:
+            'ep-winter-unit-b9z0h1g2-pooler.c-7.eu-central-1.aws.neon.tech',
+          database: ALLOWED_STAGING_DATABASE,
+        }),
+      (err) => err instanceof CliSafeError && err.code === 'TARGET_NOT_ALLOWED',
+    )
+  })
+
+  it('mauvaise base refusée', () => {
+    assert.throws(
+      () =>
+        assertAllowedStagingTarget({
+          hostname: ALLOWED_STAGING_HOSTNAME,
+          database: 'production',
+        }),
+      (err) => {
+        assert.ok(err instanceof CliSafeError)
+        assert.equal(err.code, 'TARGET_NOT_ALLOWED')
+        assert.match(err.message, /database=production/)
+        assert.match(err.message, /attendu.*database=neondb/)
+        return true
+      },
+    )
+  })
+
+  it('cible refusée : createClient jamais appelé, aucune requête SQL', async () => {
+    let clientBuilt = false
+    let queryCalled = false
+    let transactionCalled = false
+    await assert.rejects(
+      () =>
+        runSecurityAuditLogsClosureMigration({
+          env: {
+            DATABASE_URL:
+              'postgresql://u:secret@ep-prod.example.neon.tech/neondb',
+            CONFIRM: CONFIRM_VALUE,
+          },
+          createClient: () => {
+            clientBuilt = true
+            return {
+              query: () => {
+                queryCalled = true
+              },
+              transaction: async () => {
+                transactionCalled = true
+              },
+            }
+          },
+          log: () => {},
+        }),
+      (err) => {
+        assert.ok(err instanceof CliSafeError)
+        assert.equal(err.code, 'TARGET_NOT_ALLOWED')
+        assert.match(err.message, /host=ep-prod\.example\.neon\.tech/)
+        assert.match(err.message, /database=neondb/)
+        assert.doesNotMatch(err.message, /secret/)
+        assert.doesNotMatch(err.message, /postgresql:\/\//)
+        return true
+      },
+    )
+    assert.equal(clientBuilt, false)
+    assert.equal(queryCalled, false)
+    assert.equal(transactionCalled, false)
   })
 
   it('refuse sans confirmation', async () => {
@@ -46,8 +170,7 @@ describe('migrateSecurityAuditLogsClosure — garde-fous runner', () => {
       () =>
         runSecurityAuditLogsClosureMigration({
           env: {
-            DATABASE_URL:
-              'postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb',
+            DATABASE_URL: STAGING_URL,
           },
           createClient: () => {
             clientBuilt = true
@@ -60,13 +183,12 @@ describe('migrateSecurityAuditLogsClosure — garde-fous runner', () => {
     assert.equal(clientBuilt, false)
   })
 
-  it('exécute une seule transaction (client mock)', async () => {
+  it('exécute une seule transaction (client mock) sur staging exact', async () => {
     /** @type {unknown[][]} */
     const transactions = []
     const result = await runSecurityAuditLogsClosureMigration({
       env: {
-        DATABASE_URL:
-          'postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb',
+        DATABASE_URL: STAGING_URL,
         CONFIRM: CONFIRM_VALUE,
       },
       createClient: () => ({
@@ -79,6 +201,8 @@ describe('migrateSecurityAuditLogsClosure — garde-fous runner', () => {
       log: () => {},
     })
     assert.equal(result.ok, true)
+    assert.equal(result.target.hostname, ALLOWED_STAGING_HOSTNAME)
+    assert.equal(result.target.database, ALLOWED_STAGING_DATABASE)
     assert.equal(result.statementCount, 2)
     assert.equal(transactions.length, 1)
     assert.deepEqual(transactions[0], [
@@ -94,8 +218,7 @@ describe('migrateSecurityAuditLogsClosure — garde-fous runner', () => {
       () =>
         runSecurityAuditLogsClosureMigration({
           env: {
-            DATABASE_URL:
-              'postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb',
+            DATABASE_URL: STAGING_URL,
             CONFIRM: CONFIRM_VALUE,
           },
           createClient: () => ({
