@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from 'react'
 import { Navigate } from 'react-router-dom'
+import EmployeeZonesModal from '../../components/EmployeeZonesModal.jsx'
 import { useAuth } from '../../contexts/AuthContext.jsx'
 import {
   createTeamUser,
@@ -36,6 +37,7 @@ export default function TeamSettings() {
   const [editingId, setEditingId] = useState(null)
   const [editNom, setEditNom] = useState('')
   const [editRole, setEditRole] = useState('STAFF')
+  const [zonesModalMember, setZonesModalMember] = useState(null)
 
   useEffect(() => {
     if (!isAdmin) return undefined
@@ -383,6 +385,16 @@ export default function TeamSettings() {
                     >
                       Supprimer
                     </button>
+                    {String(member.role || '').toLowerCase() === 'admin' ? null : (
+                      <button
+                        type="button"
+                        onClick={() => setZonesModalMember(member)}
+                        disabled={busy}
+                        className="rounded-lg px-2.5 py-1 text-xs font-medium text-teal-700 hover:bg-teal-50 disabled:opacity-50"
+                      >
+                        Gérer les zones
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -390,6 +402,12 @@ export default function TeamSettings() {
           ))}
         </ul>
       )}
+
+      <EmployeeZonesModal
+        open={Boolean(zonesModalMember)}
+        member={zonesModalMember}
+        onClose={() => setZonesModalMember(null)}
+      />
     </section>
   )
 }

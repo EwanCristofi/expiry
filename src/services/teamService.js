@@ -46,3 +46,27 @@ export async function setTeamUserActive(id, isActive) {
 export async function deleteTeamUser(id) {
   await apiFetch(`/api/team/users/${id}`, { method: 'DELETE' })
 }
+
+/**
+ * Zones de la pharmacie + affectation explicite / état partagé pour un employé.
+ * @param {string} userId
+ * @returns {Promise<Array<{ id: number, name: string, assigned: boolean, shared: boolean }>>}
+ */
+export async function listUserZones(userId) {
+  const data = await apiFetch(`/api/team/users/${userId}/zones`)
+  return Array.isArray(data.zones) ? data.zones : []
+}
+
+/**
+ * Remplace les affectations explicites d’un employé.
+ * @param {string} userId
+ * @param {number[]} zoneIds
+ * @returns {Promise<Array<{ id: number, name: string, assigned: boolean, shared: boolean }>>}
+ */
+export async function replaceUserZones(userId, zoneIds) {
+  const data = await apiFetch(`/api/team/users/${userId}/zones`, {
+    method: 'PUT',
+    json: { zone_ids: zoneIds },
+  })
+  return Array.isArray(data.zones) ? data.zones : []
+}

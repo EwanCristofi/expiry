@@ -51,8 +51,8 @@ import {
 } from './productLogic.js'
 import {
   computeAccessibleZoneIds as computeAccessibleZoneIdsImported,
-  listZoneAssignees,
-  replaceZoneAssignees,
+  listUserZoneAssignments,
+  replaceUserZoneAssignments,
 } from './zoneAssignments.js'
 import { resolveZoneScope } from './zoneScope.js'
 import {
@@ -717,45 +717,6 @@ app.delete(
   },
 )
 
-app.get(
-  '/api/zones/:id/assignees',
-  requireAuth,
-  requireActiveTrial,
-  requireAdmin,
-  async (c) => {
-    try {
-      const auth = c.get('auth')
-      const id = parseRequiredPositiveIntPath(c.req.param('id'))
-      const userIds = await listZoneAssignees(auth.pharmacyId, id)
-      return c.json({ user_ids: userIds })
-    } catch (err) {
-      return respondError(c, err, 'api/zones/assignees GET')
-    }
-  },
-)
-
-app.put(
-  '/api/zones/:id/assignees',
-  requireAuth,
-  requireActiveTrial,
-  requireAdmin,
-  async (c) => {
-    try {
-      const auth = c.get('auth')
-      const id = parseRequiredPositiveIntPath(c.req.param('id'))
-      const body = await c.req.json()
-      const result = await replaceZoneAssignees(
-        auth.pharmacyId,
-        id,
-        body?.user_ids ?? body?.userIds,
-      )
-      return c.json(result)
-    } catch (err) {
-      return respondError(c, err, 'api/zones/assignees PUT')
-    }
-  },
-)
-
 app.get('/api/scans/search', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
@@ -943,6 +904,45 @@ app.post(
       return c.json(result, 201)
     } catch (err) {
       return respondError(c, err, 'api/team/users POST')
+    }
+  },
+)
+
+app.get(
+  '/api/team/users/:id/zones',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const userId = requireAuditUuid(c.req.param('id'), 'user_id')
+      const result = await listUserZoneAssignments(auth.pharmacyId, userId)
+      return c.json(result)
+    } catch (err) {
+      return respondError(c, err, 'api/team/users/zones GET')
+    }
+  },
+)
+
+app.put(
+  '/api/team/users/:id/zones',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const userId = requireAuditUuid(c.req.param('id'), 'user_id')
+      const body = await c.req.json()
+      const result = await replaceUserZoneAssignments(
+        auth.pharmacyId,
+        userId,
+        body?.zone_ids ?? body?.zoneIds,
+      )
+      return c.json(result)
+    } catch (err) {
+      return respondError(c, err, 'api/team/users/zones PUT')
     }
   },
 )

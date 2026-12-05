@@ -94,30 +94,6 @@ export async function deleteZone(id) {
 }
 
 /**
- * Utilisateurs affectés à une zone (admin).
- * @param {number} zoneId
- * @returns {Promise<string[]>}
- */
-export async function listZoneAssignees(zoneId) {
-  const data = await apiFetch(`/api/zones/${zoneId}/assignees`)
-  return Array.isArray(data.user_ids) ? data.user_ids : []
-}
-
-/**
- * Remplace les affectations d’une zone (admin). Tableau vide = zone partagée.
- * @param {number} zoneId
- * @param {string[]} userIds
- * @returns {Promise<string[]>}
- */
-export async function replaceZoneAssignees(zoneId, userIds) {
-  const data = await apiFetch(`/api/zones/${zoneId}/assignees`, {
-    method: 'PUT',
-    json: { user_ids: userIds },
-  })
-  return Array.isArray(data.user_ids) ? data.user_ids : []
-}
-
-/**
  * Recherche globale dans le stock (nom, CIP, zone, laboratoire).
  * @param {{
  *   q?: string,

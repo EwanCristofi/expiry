@@ -6,6 +6,7 @@
 import { sql, withPharmacy } from './db.js'
 import { HttpError, publicHttpError } from './httpError.js'
 import { requireAuditUuid } from './securityAudit.js'
+import { ZONE_IDS_MAX_COUNT } from './zoneScope.js'
 
 /** @type {typeof withPharmacy} */
 let withPharmacyImpl = withPharmacy
@@ -26,32 +27,34 @@ export function setZoneAssignmentsDbForTests(overrides) {
   if (overrides.sql) sqlImpl = overrides.sql
 }
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-
 /**
  * @param {unknown} raw
- * @returns {string[]}
+ * @returns {number[]}
  */
-export function parseAssigneeUserIds(raw) {
+export function parseAssigneeZoneIds(raw) {
   if (raw === undefined || raw === null) {
-    throw publicHttpError('La liste user_ids est obligatoire', 400)
+    throw publicHttpError('La liste zone_ids est obligatoire', 400)
   }
   if (!Array.isArray(raw)) {
-    throw publicHttpError('user_ids doit être un tableau', 400)
+    throw publicHttpError('zone_ids doit être un tableau', 400)
   }
-  if (raw.length > 200) {
-    throw publicHttpError('Trop d’utilisateurs dans la sélection', 400)
+  if (raw.length > ZONE_IDS_MAX_COUNT) {
+    throw publicHttpError('Trop de zones dans la sélection', 400)
   }
 
-  /** @type {string[]} */
+  /** @type {number[]} */
   const ids = []
   const seen = new Set()
   for (const item of raw) {
-    if (typeof item !== 'string' || !UUID_RE.test(item)) {
-      throw publicHttpError('Identifiant utilisateur invalide', 400)
+    const id =
+      typeof item === 'number'
+        ? item
+        : typeof item === 'string' && /^\d+$/.test(item)
+          ? Number(item)
+          : NaN
+    if (!Number.isSafeInteger(id) || id < 1) {
+      throw publicHttpError('Identifiant de zone invalide', 400)
     }
-    const id = item.toLowerCase()
     if (seen.has(id)) continue
     seen.add(id)
     ids.push(id)
@@ -94,75 +97,114 @@ export async function computeAccessibleZoneIds(pharmacyId, userId) {
 }
 
 /**
- * @param {string} pharmacyId
- * @param {number} zoneId
- * @returns {Promise<string[]>}
+ * @param {{ id?: unknown, nom_zone?: unknown, name?: unknown, assigned?: unknown, shared?: unknown }} row
+ * @returns {{ id: number, name: string, assigned: boolean, shared: boolean }}
  */
-export async function listZoneAssignees(pharmacyId, zoneId) {
-  const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
-  if (!Number.isSafeInteger(zoneId) || zoneId < 1) {
-    throw publicHttpError('Identifiant de zone invalide', 400)
+function mapUserZoneRow(row) {
+  const id = Number(row.id)
+  return {
+    id,
+    name: String(row.nom_zone ?? row.name ?? ''),
+    assigned: Boolean(row.assigned),
+    shared: Boolean(row.shared),
   }
-
-  const [zones, rows] = await withPharmacyImpl(pharmacy, [
-    sqlImpl`
-      SELECT id FROM zones_stockage WHERE id = ${zoneId}
-    `,
-    sqlImpl`
-      SELECT user_id
-      FROM zone_user_assignments
-      WHERE zone_id = ${zoneId}
-      ORDER BY user_id ASC
-    `,
-  ])
-
-  if (!zones?.[0]) {
-    throw publicHttpError('Zone introuvable', 404)
-  }
-
-  return (rows ?? []).map((row) => String(row.user_id))
 }
 
 /**
- * Remplace intégralement les affectations d’une zone.
- * Tableau vide → zone partagée (aucune ligne).
+ * Toutes les zones de la pharmacie, avec affectation explicite à l’employé
+ * et état partagé (0 affectation = accessible à toute la pharmacie).
  *
  * @param {string} pharmacyId
- * @param {number} zoneId
- * @param {unknown} rawUserIds
- * @returns {Promise<{ user_ids: string[] }>}
+ * @param {string} userId
+ * @returns {Promise<{ zones: Array<{ id: number, name: string, assigned: boolean, shared: boolean }> }>}
  */
-export async function replaceZoneAssignees(pharmacyId, zoneId, rawUserIds) {
+export async function listUserZoneAssignments(pharmacyId, userId) {
   const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
-  if (!Number.isSafeInteger(zoneId) || zoneId < 1) {
-    throw publicHttpError('Identifiant de zone invalide', 400)
+  const user = requireAuditUuid(userId, 'user_id')
+
+  const [users, rows] = await withPharmacyImpl(pharmacy, [
+    sqlImpl`
+      SELECT id
+      FROM users
+      WHERE pharmacy_id = ${pharmacy}::uuid
+        AND id = ${user}::uuid
+    `,
+    sqlImpl`
+      SELECT
+        z.id,
+        z.nom_zone,
+        EXISTS (
+          SELECT 1
+          FROM zone_user_assignments a
+          WHERE a.zone_id = z.id
+            AND a.user_id = ${user}::uuid
+        ) AS assigned,
+        NOT EXISTS (
+          SELECT 1
+          FROM zone_user_assignments a
+          WHERE a.zone_id = z.id
+        ) AS shared
+      FROM zones_stockage z
+      ORDER BY z.nom_zone ASC, z.id ASC
+    `,
+  ])
+
+  if (!users?.[0]) {
+    throw publicHttpError('Utilisateur introuvable', 404)
   }
-  const userIds = parseAssigneeUserIds(rawUserIds)
+
+  return {
+    zones: (rows ?? [])
+      .map(mapUserZoneRow)
+      .filter((zone) => Number.isSafeInteger(zone.id) && zone.id >= 1),
+  }
+}
+
+/**
+ * Remplace les affectations explicites d’un employé (toutes ses lignes).
+ * Ne touche jamais les affectations des autres utilisateurs.
+ * Tableau vide → suppression de toutes ses affectations explicites.
+ *
+ * @param {string} pharmacyId
+ * @param {string} userId
+ * @param {unknown} rawZoneIds
+ * @returns {Promise<{ zones: Array<{ id: number, name: string, assigned: boolean, shared: boolean }> }>}
+ */
+export async function replaceUserZoneAssignments(
+  pharmacyId,
+  userId,
+  rawZoneIds,
+) {
+  const pharmacy = requireAuditUuid(pharmacyId, 'pharmacy_id')
+  const user = requireAuditUuid(userId, 'user_id')
+  const zoneIds = parseAssigneeZoneIds(rawZoneIds)
 
   try {
-    // Validation avant mutation (évite un DELETE si les user_ids sont invalides).
+    // Validation avant mutation (évite un DELETE si les zone_ids sont invalides).
     const validateQueries = [
       sqlImpl`
-        SELECT id FROM zones_stockage WHERE id = ${zoneId}
-      `,
-    ]
-    if (userIds.length > 0) {
-      validateQueries.push(sqlImpl`
         SELECT id
         FROM users
         WHERE pharmacy_id = ${pharmacy}::uuid
-          AND id = ANY(${userIds}::uuid[])
+          AND id = ${user}::uuid
+      `,
+    ]
+    if (zoneIds.length > 0) {
+      validateQueries.push(sqlImpl`
+        SELECT id
+        FROM zones_stockage
+        WHERE id = ANY(${zoneIds}::int[])
       `)
     }
     const validated = await withPharmacyImpl(pharmacy, validateQueries)
     if (!validated[0]?.[0]) {
-      throw publicHttpError('Zone introuvable', 404)
+      throw publicHttpError('Utilisateur introuvable', 404)
     }
-    if (userIds.length > 0) {
-      const foundUsers = validated[1] ?? []
-      if (foundUsers.length !== userIds.length) {
+    if (zoneIds.length > 0) {
+      const foundZones = validated[1] ?? []
+      if (foundZones.length !== zoneIds.length) {
         throw publicHttpError(
-          'Un ou plusieurs utilisateurs sont introuvables dans cette pharmacie',
+          'Une ou plusieurs zones sont introuvables dans cette pharmacie',
           400,
         )
       }
@@ -171,36 +213,26 @@ export async function replaceZoneAssignees(pharmacyId, zoneId, rawUserIds) {
     const mutateQueries = [
       sqlImpl`
         DELETE FROM zone_user_assignments
-        WHERE zone_id = ${zoneId}
+        WHERE user_id = ${user}::uuid
       `,
     ]
-    if (userIds.length > 0) {
+    if (zoneIds.length > 0) {
       mutateQueries.push(sqlImpl`
         INSERT INTO zone_user_assignments (pharmacy_id, zone_id, user_id)
-        SELECT ${pharmacy}::uuid, ${zoneId}, u.id
-        FROM users u
-        WHERE u.pharmacy_id = ${pharmacy}::uuid
-          AND u.id = ANY(${userIds}::uuid[])
+        SELECT ${pharmacy}::uuid, z.id, ${user}::uuid
+        FROM zones_stockage z
+        WHERE z.id = ANY(${zoneIds}::int[])
       `)
     }
-    mutateQueries.push(sqlImpl`
-      SELECT user_id
-      FROM zone_user_assignments
-      WHERE zone_id = ${zoneId}
-      ORDER BY user_id ASC
-    `)
 
-    const mutated = await withPharmacyImpl(pharmacy, mutateQueries)
-    const finalRows = mutated[mutated.length - 1] ?? []
-    return {
-      user_ids: finalRows.map((row) => String(row.user_id)),
-    }
+    await withPharmacyImpl(pharmacy, mutateQueries)
+    return listUserZoneAssignments(pharmacy, user)
   } catch (err) {
     if (err instanceof HttpError) throw err
     // FK composite / violation → utilisateur ou zone hors pharmacie.
     if (err?.code === '23503') {
       throw publicHttpError(
-        'Un ou plusieurs utilisateurs sont introuvables dans cette pharmacie',
+        'Une ou plusieurs zones sont introuvables dans cette pharmacie',
         400,
       )
     }

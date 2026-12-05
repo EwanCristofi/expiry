@@ -22,7 +22,6 @@ const JWT_SECRET = 'zone-scope-http-test-secret!!'
 const PHARMACY_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const USER_STAFF = '11111111-1111-4111-8111-111111111111'
 const USER_ADMIN = '22222222-2222-4222-8222-222222222222'
-const USER_OTHER = '33333333-3333-4333-8333-333333333333'
 const SCAN_ID = '44444444-4444-4444-8444-444444444444'
 
 const ORIGINAL_ENV = {
@@ -306,28 +305,59 @@ describe('zone scope HTTP', () => {
     assert.deepEqual(written, [true, false])
   })
 
-  it('staff : routes assignees → 403', async () => {
+  it('staff : routes team user zones → 403', async () => {
     const headers = await authAs('staff', [1])
-    const getRes = await app.request('http://localhost/api/zones/1/assignees', {
-      headers,
-    })
+    const getRes = await app.request(
+      `http://localhost/api/team/users/${USER_STAFF}/zones`,
+      { headers },
+    )
     assert.equal(getRes.status, 403)
-    const putRes = await app.request('http://localhost/api/zones/1/assignees', {
-      method: 'PUT',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_ids: [USER_STAFF] }),
-    })
+    const putRes = await app.request(
+      `http://localhost/api/team/users/${USER_STAFF}/zones`,
+      {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zone_ids: [1] }),
+      },
+    )
     assert.equal(putRes.status, 403)
   })
 
-  it('admin : PUT assignees refuse user d’une autre pharmacie', async () => {
+  it('admin : GET team user zones', async () => {
+    setZoneAssignmentsDbForTests({
+      withPharmacy: async () => [
+        [{ id: USER_STAFF }],
+        [
+          { id: 1, nom_zone: 'Frigo', assigned: true, shared: false },
+          { id: 2, nom_zone: 'Réserve', assigned: false, shared: true },
+        ],
+      ],
+      sql: Object.assign(
+        (strings, ...values) => ({ text: joinSql(strings), values }),
+        { query() {}, transaction() {} },
+      ),
+    })
+    const headers = await authAs('admin', [1, 2, 3])
+    const res = await app.request(
+      `http://localhost/api/team/users/${USER_STAFF}/zones`,
+      { headers },
+    )
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.deepEqual(body.zones, [
+      { id: 1, name: 'Frigo', assigned: true, shared: false },
+      { id: 2, name: 'Réserve', assigned: false, shared: true },
+    ])
+  })
+
+  it('admin : PUT team user zones refuse zone hors pharmacie', async () => {
     setZoneAssignmentsDbForTests({
       withPharmacy: async (_pharmacyId, queries) => {
         const text = String(queries[0]?.text ?? '')
         if (/DELETE FROM zone_user_assignments/i.test(text)) {
           throw new Error('mutation inattendue')
         }
-        return [[{ id: 1 }], [{ id: USER_ADMIN }]]
+        return [[{ id: USER_STAFF }], [{ id: 1 }]]
       },
       sql: Object.assign(
         (strings, ...values) => ({ text: joinSql(strings), values }),
@@ -335,25 +365,35 @@ describe('zone scope HTTP', () => {
       ),
     })
     const headers = await authAs('admin', [1, 2, 3])
-    const res = await app.request('http://localhost/api/zones/1/assignees', {
-      method: 'PUT',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_ids: [USER_ADMIN, USER_OTHER] }),
-    })
+    const res = await app.request(
+      `http://localhost/api/team/users/${USER_STAFF}/zones`,
+      {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zone_ids: [1, 99] }),
+      },
+    )
     assert.equal(res.status, 400)
   })
 
-  it('admin : PUT assignees succès (remplacement)', async () => {
+  it('admin : PUT team user zones succès (remplacement employé)', async () => {
     /** @type {string[]} */
     const texts = []
+    let phase = 0
     setZoneAssignmentsDbForTests({
       withPharmacy: async (_pharmacyId, queries) => {
+        phase += 1
         for (const q of queries) texts.push(String(q?.text ?? q))
-        const text = String(queries[0]?.text ?? '')
-        if (/DELETE FROM zone_user_assignments/i.test(text)) {
-          return [[], [{ user_id: USER_STAFF }]]
+        if (phase === 1) {
+          return [[{ id: USER_STAFF }], [{ id: 1 }]]
         }
-        return [[{ id: 1 }], [{ id: USER_STAFF }]]
+        if (phase === 2) {
+          return [[], []]
+        }
+        return [
+          [{ id: USER_STAFF }],
+          [{ id: 1, nom_zone: 'Frigo', assigned: true, shared: false }],
+        ]
       },
       sql: Object.assign(
         (strings, ...values) => ({ text: joinSql(strings), values }),
@@ -361,29 +401,42 @@ describe('zone scope HTTP', () => {
       ),
     })
     const headers = await authAs('admin', [1, 2, 3])
-    const res = await app.request('http://localhost/api/zones/1/assignees', {
-      method: 'PUT',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_ids: [USER_STAFF] }),
-    })
+    const res = await app.request(
+      `http://localhost/api/team/users/${USER_STAFF}/zones`,
+      {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zone_ids: [1] }),
+      },
+    )
     assert.equal(res.status, 200)
     const body = await res.json()
-    assert.deepEqual(body.user_ids, [USER_STAFF])
+    assert.deepEqual(body.zones, [
+      { id: 1, name: 'Frigo', assigned: true, shared: false },
+    ])
     assert.ok(texts.some((t) => /DELETE FROM zone_user_assignments/i.test(t)))
+    assert.ok(texts.some((t) => /WHERE user_id/i.test(t)))
     assert.ok(texts.some((t) => /INSERT INTO zone_user_assignments/i.test(t)))
   })
 
-  it('admin : PUT assignees [] → zone partagée (delete sans insert)', async () => {
+  it('admin : PUT team user zones [] → delete sans insert', async () => {
     /** @type {string[]} */
     const texts = []
+    let phase = 0
     setZoneAssignmentsDbForTests({
       withPharmacy: async (_pharmacyId, queries) => {
+        phase += 1
         for (const q of queries) texts.push(String(q?.text ?? q))
-        const text = String(queries[0]?.text ?? '')
-        if (/DELETE FROM zone_user_assignments/i.test(text)) {
-          return [[], []]
+        if (phase === 1) {
+          return [[{ id: USER_STAFF }]]
         }
-        return [[{ id: 1 }]]
+        if (phase === 2) {
+          return [[]]
+        }
+        return [
+          [{ id: USER_STAFF }],
+          [{ id: 1, nom_zone: 'Partagée', assigned: false, shared: true }],
+        ]
       },
       sql: Object.assign(
         (strings, ...values) => ({ text: joinSql(strings), values }),
@@ -391,13 +444,19 @@ describe('zone scope HTTP', () => {
       ),
     })
     const headers = await authAs('admin', [1])
-    const res = await app.request('http://localhost/api/zones/1/assignees', {
-      method: 'PUT',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_ids: [] }),
-    })
+    const res = await app.request(
+      `http://localhost/api/team/users/${USER_STAFF}/zones`,
+      {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zone_ids: [] }),
+      },
+    )
     assert.equal(res.status, 200)
-    assert.deepEqual((await res.json()).user_ids, [])
+    const body = await res.json()
+    assert.deepEqual(body.zones, [
+      { id: 1, name: 'Partagée', assigned: false, shared: true },
+    ])
     assert.ok(texts.some((t) => /DELETE FROM zone_user_assignments/i.test(t)))
     assert.ok(!texts.some((t) => /INSERT INTO zone_user_assignments/i.test(t)))
   })
