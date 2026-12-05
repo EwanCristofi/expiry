@@ -50,6 +50,12 @@ import {
   setZoneVerified as setZoneVerifiedImported,
 } from './productLogic.js'
 import {
+  computeAccessibleZoneIds as computeAccessibleZoneIdsImported,
+  listZoneAssignees,
+  replaceZoneAssignees,
+} from './zoneAssignments.js'
+import { resolveZoneScope } from './zoneScope.js'
+import {
   createTeamMember,
   deleteTeamMember,
   listTeamMembers,
@@ -104,6 +110,16 @@ let setScanVerified = setScanVerifiedImported
 let deleteScan = deleteScanImported
 /** @type {typeof updatePharmacyStatusImported} */
 let updatePharmacyStatus = updatePharmacyStatusImported
+/** @type {typeof computeAccessibleZoneIdsImported} */
+let computeAccessibleZoneIds = computeAccessibleZoneIdsImported
+
+/**
+ * Injection du calcul des zones à la connexion (tests uniquement).
+ * @param {null | typeof computeAccessibleZoneIdsImported} fn
+ */
+export function setLoginZoneIdsResolverForTests(fn) {
+  computeAccessibleZoneIds = fn ?? computeAccessibleZoneIdsImported
+}
 
 /**
  * PARTIAL-03…06 — Remplace les fns métier pour tests HTTP.
@@ -411,7 +427,9 @@ app.get('/api/cron/cleanup', async (c) => {
  * @param {200 | 201} [status=200]
  */
 async function issueAuthResponse(c, user, status = 200) {
-  const token = await signToken(user)
+  // Périmètre zones calculé une seule fois à la connexion (admin inclus).
+  const zoneIds = await computeAccessibleZoneIds(user.pharmacy_id, user.id)
+  const token = await signToken({ ...user, zone_ids: zoneIds })
   setCookie(c, TOKEN_COOKIE, token, getAuthCookieOptions(isProd))
   // P1/P2 : le JWT n’est plus exposé dans le JSON (cookie HttpOnly uniquement).
   return c.json(buildSessionAuthJson(user, isPlatformAdmin), status)
@@ -570,51 +588,73 @@ app.get('/api/products/resolve', requireAuth, requireActiveTrial, async (c) => {
 app.get('/api/zones', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const zones = await listZones(auth.pharmacyId)
+    const zones = await listZones(auth.pharmacyId, resolveZoneScope(auth))
     return c.json({ zones })
   } catch (err) {
     return respondError(c, err, 'api/zones')
   }
 })
 
-app.post('/api/zones', requireAuth, requireActiveTrial, async (c) => {
-  try {
-    const auth = c.get('auth')
-    const body = await c.req.json()
-    const zone = await createZone(auth.pharmacyId, body?.nom_zone ?? body?.nomZone)
-    return c.json({ zone }, 201)
-  } catch (err) {
-    return respondError(c, err, 'api/zones POST')
-  }
-})
+app.post(
+  '/api/zones',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const body = await c.req.json()
+      const zone = await createZone(
+        auth.pharmacyId,
+        body?.nom_zone ?? body?.nomZone,
+      )
+      return c.json({ zone }, 201)
+    } catch (err) {
+      return respondError(c, err, 'api/zones POST')
+    }
+  },
+)
 
-app.post('/api/zones/bulk', requireAuth, requireActiveTrial, async (c) => {
-  try {
-    const auth = c.get('auth')
-    const body = await c.req.json()
-    const items = Array.isArray(body) ? body : body?.zones
-    const result = await bulkCreateZones(auth.pharmacyId, items)
-    return c.json(result, 201)
-  } catch (err) {
-    return respondError(c, err, 'api/zones/bulk')
-  }
-})
+app.post(
+  '/api/zones/bulk',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const body = await c.req.json()
+      const items = Array.isArray(body) ? body : body?.zones
+      const result = await bulkCreateZones(auth.pharmacyId, items)
+      return c.json(result, 201)
+    } catch (err) {
+      return respondError(c, err, 'api/zones/bulk')
+    }
+  },
+)
 
-app.patch('/api/zones/:id', requireAuth, requireActiveTrial, async (c) => {
-  try {
-    const auth = c.get('auth')
-    const id = parseRequiredPositiveIntPath(c.req.param('id'))
-    const body = await c.req.json()
-    const zone = await renameZone(
-      auth.pharmacyId,
-      id,
-      body?.nom_zone ?? body?.nomZone,
-    )
-    return c.json({ zone })
-  } catch (err) {
-    return respondError(c, err, 'api/zones PATCH')
-  }
-})
+app.patch(
+  '/api/zones/:id',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const id = parseRequiredPositiveIntPath(c.req.param('id'))
+      const body = await c.req.json()
+      const zone = await renameZone(
+        auth.pharmacyId,
+        id,
+        body?.nom_zone ?? body?.nomZone,
+        resolveZoneScope(auth),
+      )
+      return c.json({ zone })
+    } catch (err) {
+      return respondError(c, err, 'api/zones PATCH')
+    }
+  },
+)
 
 app.patch(
   '/api/zones/:id/verified',
@@ -629,7 +669,12 @@ app.patch(
         'is_verified',
         'isVerified',
       ])
-      const zone = await setZoneVerified(auth.pharmacyId, id, isVerified)
+      const zone = await setZoneVerified(
+        auth.pharmacyId,
+        id,
+        isVerified,
+        resolveZoneScope(auth),
+      )
       return c.json({ zone })
     } catch (err) {
       return respondError(c, err, 'api/zones/verified')
@@ -644,7 +689,10 @@ app.post(
   async (c) => {
     try {
       const auth = c.get('auth')
-      const result = await resetAllZonesVerified(auth.pharmacyId)
+      const result = await resetAllZonesVerified(
+        auth.pharmacyId,
+        resolveZoneScope(auth),
+      )
       return c.json(result)
     } catch (err) {
       return respondError(c, err, 'api/zones/reset-verification')
@@ -652,16 +700,61 @@ app.post(
   },
 )
 
-app.delete('/api/zones/:id', requireAuth, requireActiveTrial, async (c) => {
-  try {
-    const auth = c.get('auth')
-    const id = parseRequiredPositiveIntPath(c.req.param('id'))
-    await deleteZone(auth.pharmacyId, id)
-    return c.json({ ok: true })
-  } catch (err) {
-    return respondError(c, err, 'api/zones DELETE')
-  }
-})
+app.delete(
+  '/api/zones/:id',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const id = parseRequiredPositiveIntPath(c.req.param('id'))
+      await deleteZone(auth.pharmacyId, id, resolveZoneScope(auth))
+      return c.json({ ok: true })
+    } catch (err) {
+      return respondError(c, err, 'api/zones DELETE')
+    }
+  },
+)
+
+app.get(
+  '/api/zones/:id/assignees',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const id = parseRequiredPositiveIntPath(c.req.param('id'))
+      const userIds = await listZoneAssignees(auth.pharmacyId, id)
+      return c.json({ user_ids: userIds })
+    } catch (err) {
+      return respondError(c, err, 'api/zones/assignees GET')
+    }
+  },
+)
+
+app.put(
+  '/api/zones/:id/assignees',
+  requireAuth,
+  requireActiveTrial,
+  requireAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const id = parseRequiredPositiveIntPath(c.req.param('id'))
+      const body = await c.req.json()
+      const result = await replaceZoneAssignees(
+        auth.pharmacyId,
+        id,
+        body?.user_ids ?? body?.userIds,
+      )
+      return c.json(result)
+    } catch (err) {
+      return respondError(c, err, 'api/zones/assignees PUT')
+    }
+  },
+)
 
 app.get('/api/scans/search', requireAuth, requireActiveTrial, async (c) => {
   try {
@@ -675,6 +768,7 @@ app.get('/api/scans/search', requireAuth, requireActiveTrial, async (c) => {
       zoneId,
       laboratoire,
       limit: Number.isFinite(limit) ? limit : 100,
+      zoneScope: resolveZoneScope(auth),
     })
     return c.json({ items })
   } catch (err) {
@@ -685,7 +779,10 @@ app.get('/api/scans/search', requireAuth, requireActiveTrial, async (c) => {
 app.get('/api/laboratoires', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
-    const laboratoires = await listLaboratoires(auth.pharmacyId)
+    const laboratoires = await listLaboratoires(
+      auth.pharmacyId,
+      resolveZoneScope(auth),
+    )
     return c.json({ laboratoires })
   } catch (err) {
     return respondError(c, err, 'api/laboratoires')
@@ -704,6 +801,7 @@ app.get(
       const summary = await listExpiryCheckZoneStats(auth.pharmacyId, {
         year,
         month,
+        zoneScope: resolveZoneScope(auth),
       })
       return c.json(summary)
     } catch (err) {
@@ -731,6 +829,7 @@ app.get('/api/expiry-checks', requireAuth, requireActiveTrial, async (c) => {
       sort,
       limit,
       offset,
+      zoneScope: resolveZoneScope(auth),
     })
     return c.json(page)
   } catch (err) {
@@ -751,6 +850,7 @@ app.patch('/api/scans/:id/verified', requireAuth, requireActiveTrial, async (c) 
       auth.pharmacyId,
       scanId,
       isVerified,
+      resolveZoneScope(auth),
     )
     return c.json(result)
   } catch (err) {
@@ -777,6 +877,7 @@ app.post('/api/scans', requireAuth, requireActiveTrial, async (c) => {
       // Absent → false (comportement historique) ; présent invalide → 400.
       nomManuel: nomManuelField.present ? nomManuelField.value : false,
       userId: auth.userId,
+      zoneScope: resolveZoneScope(auth),
     }
     if (body != null && typeof body === 'object' && !Array.isArray(body)) {
       if (Object.prototype.hasOwnProperty.call(body, 'typeProduit')) {
@@ -797,7 +898,11 @@ app.delete('/api/scans/:id', requireAuth, requireActiveTrial, async (c) => {
   try {
     const auth = c.get('auth')
     const scanId = requireAuditUuid(c.req.param('id'), 'scan_id')
-    const result = await deleteScan(auth.pharmacyId, scanId)
+    const result = await deleteScan(
+      auth.pharmacyId,
+      scanId,
+      resolveZoneScope(auth),
+    )
     return c.json({ ok: true, ...result })
   } catch (err) {
     return respondError(c, err, 'api/scans DELETE')

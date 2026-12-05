@@ -51,6 +51,7 @@ import {
 } from './rateLimit.js'
 import { RATE_LIMIT_HMAC_SECRET_MIN_BYTES } from './rateLimitKeys.js'
 
+const ADMIN_ZONE_SCOPE = Object.freeze({ isAdmin: true, zoneIds: [] })
 const JWT_SECRET = 'test-jwt-secret-16chars-min'
 const PHARMACY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const USER_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -420,7 +421,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
         withPharmacy: async () => [[]],
       })
       await assert.rejects(
-        () => renameZone(PHARMACY_ID, 99, 'Nouveau'),
+        () => renameZone(PHARMACY_ID, 99, 'Nouveau', ADMIN_ZONE_SCOPE),
         (err) => {
           assert.equal(err.status, 404)
           assert.match(err.message, /Zone introuvable/)
@@ -437,7 +438,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
         },
       })
       await assert.rejects(
-        () => deleteZone(PHARMACY_ID, 1),
+        () => deleteZone(PHARMACY_ID, 1, ADMIN_ZONE_SCOPE),
         (err) => {
           assert.equal(classifyHttpError(err).message, GENERIC_HTTP_ERROR_MESSAGE)
           return true
@@ -505,6 +506,7 @@ describe('Modules — erreurs métier préservées / SQL masquées', () => {
             gtin: '3400930000007',
             datePeremption: '2027-01-01',
             zoneId: 1,
+            zoneScope: ADMIN_ZONE_SCOPE,
           }),
         (err) => {
           const c = classifyHttpError(err)

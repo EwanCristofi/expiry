@@ -15,6 +15,36 @@ import {
   normalizeParapharmaRefStatus,
 } from './parapharmaRefQuota.js'
 import { requireStrictBoolean } from './strictBoolean.js'
+import {
+  assertZoneInScope,
+  ZONE_ACCESS_DENIED_MESSAGE,
+} from './zoneScope.js'
+
+/**
+ * @typedef {import('./zoneScope.js').ZoneScope} ZoneScope
+ */
+
+/**
+ * Scope absent / invalide → fail-closed (staff, aucune zone).
+ * Le bypass admin n’est jamais implicite : uniquement `scope.isAdmin === true`
+ * (posé par `resolveZoneScope` depuis le rôle DB).
+ * @param {ZoneScope | null | undefined} scope
+ * @returns {ZoneScope}
+ */
+function effectiveZoneScope(scope) {
+  if (
+    scope == null ||
+    typeof scope !== 'object' ||
+    typeof scope.isAdmin !== 'boolean' ||
+    !Array.isArray(scope.zoneIds)
+  ) {
+    return { isAdmin: false, zoneIds: [] }
+  }
+  return {
+    isAdmin: scope.isAdmin === true,
+    zoneIds: scope.zoneIds,
+  }
+}
 
 const NOM_PRODUIT_MAX_LENGTH = 255
 
@@ -293,11 +323,20 @@ function mapZone(row) {
   }
 }
 
-export async function listZones(pharmacyId) {
+/**
+ * @param {string} pharmacyId
+ * @param {ZoneScope | null} [zoneScope]
+ */
+export async function listZones(pharmacyId, zoneScope = null) {
+  const scope = effectiveZoneScope(zoneScope)
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       SELECT id, nom_zone, is_verified
       FROM zones_stockage
+      WHERE (
+        ${scope.isAdmin}::boolean
+        OR id = ANY(${scope.zoneIds}::int[])
+      )
       ORDER BY nom_zone ASC
     `,
   ])
@@ -450,9 +489,17 @@ export async function bulkCreateZones(pharmacyId, items) {
   }
 }
 
-export async function renameZone(pharmacyId, id, nomZone) {
+/**
+ * @param {string} pharmacyId
+ * @param {number} id
+ * @param {unknown} nomZone
+ * @param {ZoneScope | null} [zoneScope]
+ */
+export async function renameZone(pharmacyId, id, nomZone, zoneScope = null) {
   if (!id) throw publicHttpError('Identifiant de zone manquant', 400)
   const nom = normalizeZoneName(nomZone)
+  const scope = effectiveZoneScope(zoneScope)
+  assertZoneInScope(Number(id), scope)
 
   try {
     const [rows] = await withPharmacyImpl(pharmacyId, [
@@ -460,6 +507,10 @@ export async function renameZone(pharmacyId, id, nomZone) {
         UPDATE zones_stockage
         SET nom_zone = ${nom}
         WHERE id = ${id}
+          AND (
+            ${scope.isAdmin}::boolean
+            OR id = ANY(${scope.zoneIds}::int[])
+          )
         RETURNING id, nom_zone, is_verified
       `,
     ])
@@ -480,15 +531,32 @@ export async function renameZone(pharmacyId, id, nomZone) {
  * @param {number} id
  * @param {boolean} isVerified
  */
-export async function setZoneVerified(pharmacyId, id, isVerified) {
+/**
+ * @param {string} pharmacyId
+ * @param {number} id
+ * @param {boolean} isVerified
+ * @param {ZoneScope | null} [zoneScope]
+ */
+export async function setZoneVerified(
+  pharmacyId,
+  id,
+  isVerified,
+  zoneScope = null,
+) {
   if (!id) throw publicHttpError('Identifiant de zone manquant', 400)
   const verified = requireStrictBoolean(isVerified, 'is_verified')
+  const scope = effectiveZoneScope(zoneScope)
+  assertZoneInScope(Number(id), scope)
 
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       UPDATE zones_stockage
       SET is_verified = ${verified}
       WHERE id = ${id}
+        AND (
+          ${scope.isAdmin}::boolean
+          OR id = ANY(${scope.zoneIds}::int[])
+        )
       RETURNING id, nom_zone, is_verified
     `,
   ])
@@ -497,27 +565,48 @@ export async function setZoneVerified(pharmacyId, id, isVerified) {
 }
 
 /**
- * Remet toutes les zones à « à faire » pour une nouvelle campagne de contrôle.
+ * Remet les zones du périmètre à « à faire » pour une nouvelle campagne.
  * @param {string} pharmacyId
+ * @param {ZoneScope | null} [zoneScope]
  * @returns {Promise<{ updated: number }>}
  */
-export async function resetAllZonesVerified(pharmacyId) {
+export async function resetAllZonesVerified(pharmacyId, zoneScope = null) {
+  const scope = effectiveZoneScope(zoneScope)
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       UPDATE zones_stockage
       SET is_verified = FALSE
       WHERE is_verified = TRUE
+        AND (
+          ${scope.isAdmin}::boolean
+          OR id = ANY(${scope.zoneIds}::int[])
+        )
       RETURNING id
     `,
   ])
   return { updated: rows?.length ?? 0 }
 }
 
-export async function deleteZone(pharmacyId, id) {
+/**
+ * @param {string} pharmacyId
+ * @param {number} id
+ * @param {ZoneScope | null} [zoneScope]
+ */
+export async function deleteZone(pharmacyId, id, zoneScope = null) {
   if (!id) throw publicHttpError('Identifiant de zone manquant', 400)
+  const scope = effectiveZoneScope(zoneScope)
+  assertZoneInScope(Number(id), scope)
 
   const [linked] = await withPharmacyImpl(pharmacyId, [
-    sqlImpl`SELECT COUNT(*)::int AS count FROM scans WHERE zone_id = ${id}`,
+    sqlImpl`
+      SELECT COUNT(*)::int AS count
+      FROM scans
+      WHERE zone_id = ${id}
+        AND (
+          ${scope.isAdmin}::boolean
+          OR zone_id = ANY(${scope.zoneIds}::int[])
+        )
+    `,
   ])
   if ((linked[0]?.count ?? 0) > 0) {
     throw publicHttpError(
@@ -530,6 +619,10 @@ export async function deleteZone(pharmacyId, id) {
     sqlImpl`
       DELETE FROM zones_stockage
       WHERE id = ${id}
+        AND (
+          ${scope.isAdmin}::boolean
+          OR id = ANY(${scope.zoneIds}::int[])
+        )
       RETURNING id
     `,
   ])
@@ -556,16 +649,25 @@ function formatScanDate(value) {
  *   zoneId?: number | null,
  *   laboratoire?: string | null,
  *   limit?: number,
+ *   zoneScope?: ZoneScope | null,
  * }} options
  */
 export async function searchScans(
   pharmacyId,
-  { q = '', zoneId = null, laboratoire = null, limit = 100 } = {},
+  {
+    q = '',
+    zoneId = null,
+    laboratoire = null,
+    limit = 100,
+    zoneScope = null,
+  } = {},
 ) {
+  const scope = effectiveZoneScope(zoneScope)
   const query = String(q ?? '').trim()
   const labFilter = String(laboratoire ?? '').trim()
   const hasZone = zoneId != null && Number.isFinite(Number(zoneId))
   const zoneFilterId = hasZone ? Number(zoneId) : 0
+  if (hasZone) assertZoneInScope(zoneFilterId, scope)
   const hasLab = labFilter.length > 0
   const hasQuery = query.length >= 2
 
@@ -611,6 +713,10 @@ export async function searchScans(
           OR s.zone_id = ${zoneFilterId}
         )
         AND (
+          ${scope.isAdmin}::boolean
+          OR s.zone_id = ANY(${scope.zoneIds}::int[])
+        )
+        AND (
           ${!hasLab}::boolean
           OR COALESCE(
             NULLIF(TRIM(m.laboratoire), ''),
@@ -640,11 +746,14 @@ export async function searchScans(
 }
 
 /**
- * Laboratoires distincts présents dans le stock de la pharmacie.
+ * Laboratoires distincts présents dans le stock accessible.
+ * Filtré par zones pour le staff (évite la fuite inter-zones).
  * @param {string} pharmacyId
+ * @param {ZoneScope | null} [zoneScope]
  * @returns {Promise<string[]>}
  */
-export async function listLaboratoires(pharmacyId) {
+export async function listLaboratoires(pharmacyId, zoneScope = null) {
+  const scope = effectiveZoneScope(zoneScope)
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       SELECT DISTINCT
@@ -661,6 +770,10 @@ export async function listLaboratoires(pharmacyId) {
         NULLIF(TRIM(m.laboratoire), ''),
         NULLIF(TRIM(p.laboratoire), '')
       ) IS NOT NULL
+        AND (
+          ${scope.isAdmin}::boolean
+          OR s.zone_id = ANY(${scope.zoneIds}::int[])
+        )
       ORDER BY 1 ASC
     `,
   ])
@@ -674,17 +787,21 @@ export async function listLaboratoires(pharmacyId) {
  * Agrégats par zone pour un mois de péremption (périmètre pharmacie RLS).
  * Calculés sur l'ensemble du mois, indépendamment de la pagination.
  * @param {string} pharmacyId
- * @param {{ year: number, month: number }} options
+ * @param {{ year: number, month: number, zoneScope?: ZoneScope | null }} options
  * @returns {Promise<{
  *   zones: Array<{ id: number, nom_zone: string, total: number, pending: number }>,
  *   total: number,
  *   pending: number,
  * }>}
  */
-export async function listExpiryCheckZoneStats(pharmacyId, { year, month }) {
+export async function listExpiryCheckZoneStats(
+  pharmacyId,
+  { year, month, zoneScope = null },
+) {
   if (!year || !month || month < 1 || month > 12) {
     throw publicHttpError('Mois / année invalides', 400)
   }
+  const scope = effectiveZoneScope(zoneScope)
 
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
@@ -698,6 +815,10 @@ export async function listExpiryCheckZoneStats(pharmacyId, { year, month }) {
       WHERE EXTRACT(YEAR FROM s.date_peremption) = ${year}
         AND EXTRACT(MONTH FROM s.date_peremption) = ${month}
         AND s.zone_id IS NOT NULL
+        AND (
+          ${scope.isAdmin}::boolean
+          OR s.zone_id = ANY(${scope.zoneIds}::int[])
+        )
       GROUP BY s.zone_id, z.nom_zone
       ORDER BY z.nom_zone ASC NULLS LAST, s.zone_id ASC
     `,
@@ -728,6 +849,7 @@ export async function listExpiryCheckZoneStats(pharmacyId, { year, month }) {
  *   sort?: string,
  *   limit?: unknown,
  *   offset?: unknown,
+ *   zoneScope?: ZoneScope | null,
  * }} options
  * @returns {Promise<{
  *   items: Array<object>,
@@ -746,12 +868,14 @@ export async function listExpiryChecks(
     sort = 'date',
     limit = EXPIRY_CHECKS_DEFAULT_LIMIT,
     offset = 0,
+    zoneScope = null,
   },
 ) {
   if (!year || !month || month < 1 || month > 12) {
     throw publicHttpError('Mois / année invalides', 400)
   }
 
+  const scope = effectiveZoneScope(zoneScope)
   const { limit: safeLimit, offset: safeOffset } =
     normalizeExpiryChecksPagination(limit, offset)
 
@@ -759,6 +883,7 @@ export async function listExpiryChecks(
   const onlyVerified = status === 'verified'
   const allZones = zoneId == null
   const zoneFilterId = zoneId ?? 0
+  if (!allZones) assertZoneInScope(zoneFilterId, scope)
   const sortByName = sort === 'name'
 
   // COUNT + page dans la même transaction RLS (withPharmacy).
@@ -769,6 +894,10 @@ export async function listExpiryChecks(
       WHERE (
           ${allZones}::boolean
           OR s.zone_id = ${zoneFilterId}
+        )
+        AND (
+          ${scope.isAdmin}::boolean
+          OR s.zone_id = ANY(${scope.zoneIds}::int[])
         )
         AND EXTRACT(YEAR FROM s.date_peremption) = ${year}
         AND EXTRACT(MONTH FROM s.date_peremption) = ${month}
@@ -797,6 +926,10 @@ export async function listExpiryChecks(
       WHERE (
           ${allZones}::boolean
           OR s.zone_id = ${zoneFilterId}
+        )
+        AND (
+          ${scope.isAdmin}::boolean
+          OR s.zone_id = ANY(${scope.zoneIds}::int[])
         )
         AND EXTRACT(YEAR FROM s.date_peremption) = ${year}
         AND EXTRACT(MONTH FROM s.date_peremption) = ${month}
@@ -847,15 +980,32 @@ export async function listExpiryChecks(
   }
 }
 
-export async function setScanVerified(pharmacyId, scanId, isVerified) {
+/**
+ * Bascule réversible is_verified (1er clic → contrôlé, 2e → à contrôler).
+ * @param {string} pharmacyId
+ * @param {string} scanId
+ * @param {boolean} isVerified
+ * @param {ZoneScope | null} [zoneScope]
+ */
+export async function setScanVerified(
+  pharmacyId,
+  scanId,
+  isVerified,
+  zoneScope = null,
+) {
   if (!scanId) throw publicHttpError('Identifiant de scan manquant', 400)
   const verified = requireStrictBoolean(isVerified, 'is_verified')
+  const scope = effectiveZoneScope(zoneScope)
 
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       UPDATE scans
       SET is_verified = ${verified}
       WHERE id = ${scanId}::uuid
+        AND (
+          ${scope.isAdmin}::boolean
+          OR zone_id = ANY(${scope.zoneIds}::int[])
+        )
       RETURNING id, is_verified
     `,
   ])
@@ -928,6 +1078,7 @@ export function resolveScanTypeProduit(payload) {
  *   type_produit?: unknown,
  *   nomManuel?: unknown,
  *   userId?: unknown,
+ *   zoneScope?: ZoneScope | null,
  * }} [options]
  */
 export async function saveScan(pharmacyId, options = {}) {
@@ -938,6 +1089,7 @@ export async function saveScan(pharmacyId, options = {}) {
     zoneId,
     nomManuel,
     userId = null,
+    zoneScope = null,
   } = options
 
   const normalizedGtin = normalizeScanGtin(gtin)
@@ -946,6 +1098,8 @@ export async function saveScan(pharmacyId, options = {}) {
   const date = parseScanExpiryDate(datePeremption)
   // PARTIAL-07 — zoneId / typeProduit avant withPharmacy / SQL.
   const validatedZoneId = requireScanZoneId(zoneId)
+  const scope = effectiveZoneScope(zoneScope)
+  assertZoneInScope(validatedZoneId, scope)
   const typeProduit = resolveScanTypeProduit(options)
 
   // F-04 : absent/undefined → false (défaut historique) ; sinon booléen strict.
@@ -995,7 +1149,12 @@ export async function saveScan(pharmacyId, options = {}) {
         ${pharmacyId}::uuid,
         ${isManual}
       WHERE EXISTS (
-        SELECT 1 FROM zones_stockage WHERE id = ${validatedZoneId}
+        SELECT 1 FROM zones_stockage
+        WHERE id = ${validatedZoneId}
+          AND (
+            ${scope.isAdmin}::boolean
+            OR id = ANY(${scope.zoneIds}::int[])
+          )
       )
       ON CONFLICT (pharmacy_id, code_gtin, date_peremption, zone_id)
       DO UPDATE SET
@@ -1060,16 +1219,22 @@ export async function saveScan(pharmacyId, options = {}) {
  * décrémente `quantite` si > 1, sinon supprime la ligne.
  * @param {string} pharmacyId
  * @param {string} scanId
+ * @param {ZoneScope | null} [zoneScope]
  * @returns {Promise<{ id: string, deleted: boolean, quantite: number }>}
  */
-export async function deleteScan(pharmacyId, scanId) {
+export async function deleteScan(pharmacyId, scanId, zoneScope = null) {
   if (!scanId) throw publicHttpError('Identifiant de scan manquant', 400)
+  const scope = effectiveZoneScope(zoneScope)
 
   const [existing] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
       SELECT id, quantite
       FROM scans
       WHERE id = ${scanId}::uuid
+        AND (
+          ${scope.isAdmin}::boolean
+          OR zone_id = ANY(${scope.zoneIds}::int[])
+        )
     `,
   ])
   if (!existing[0]) throw publicHttpError('Scan introuvable', 404)
@@ -1081,6 +1246,10 @@ export async function deleteScan(pharmacyId, scanId) {
         UPDATE scans
         SET quantite = quantite - 1
         WHERE id = ${scanId}::uuid
+          AND (
+            ${scope.isAdmin}::boolean
+            OR zone_id = ANY(${scope.zoneIds}::int[])
+          )
         RETURNING id, quantite
       `,
     ])
@@ -1095,12 +1264,18 @@ export async function deleteScan(pharmacyId, scanId) {
     sqlImpl`
       DELETE FROM scans
       WHERE id = ${scanId}::uuid
+        AND (
+          ${scope.isAdmin}::boolean
+          OR zone_id = ANY(${scope.zoneIds}::int[])
+        )
       RETURNING id
     `,
   ])
   if (!rows[0]) throw publicHttpError('Scan introuvable', 404)
   return { id: String(rows[0].id), deleted: true, quantite: 0 }
 }
+
+export { ZONE_ACCESS_DENIED_MESSAGE }
 
 /**
  * Purge globale des scans périmés depuis plus de 3 mois.

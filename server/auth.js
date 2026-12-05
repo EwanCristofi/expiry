@@ -23,6 +23,12 @@ import {
 } from './platformAdmin.js'
 import { generateResetTokenPair, hashResetToken } from './resetToken.js'
 import { parseValidSiret } from './siret.js'
+import {
+  JWT_MAX_BYTES,
+  ZONE_IDS_CLAIM_INVALID_MESSAGE,
+  normalizeZoneIdsForSign,
+  parseJwtZoneIds,
+} from './zoneScope.js'
 
 export {
   EMAIL_MAX_LENGTH,
@@ -240,6 +246,7 @@ export function parseDbIsActive(raw) {
  *   role: string,
  *   email: string,
  *   session_version: number,
+ *   zone_ids?: unknown,
  * }} user
  */
 export async function signToken(user) {
@@ -247,22 +254,43 @@ export async function signToken(user) {
   if (sessionVersion === null) {
     throw new AuthError('session_version invalide pour émettre un JWT', 500)
   }
-  return new SignJWT({
+  const zoneIds = normalizeZoneIdsForSign(user.zone_ids)
+  if (zoneIds === null) {
+    throw new AuthError('zone_ids invalide pour émettre un JWT', 500)
+  }
+  const token = await new SignJWT({
     pharmacy_id: user.pharmacy_id,
     role: user.role,
     email: user.email,
     session_version: sessionVersion,
+    zone_ids: zoneIds,
   })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(String(user.id))
     .setIssuedAt()
     .setExpirationTime(TOKEN_TTL)
     .sign(getJwtSecret())
+
+  if (Buffer.byteLength(token, 'utf8') > JWT_MAX_BYTES) {
+    throw new AuthError(
+      'Trop de zones accessibles pour la session (cookie)',
+      500,
+    )
+  }
+  return token
 }
 
 /**
  * Session d’autorisation (forme consommée par les routes).
- * @typedef {{ userId: string, pharmacyId: string, role: string, email: string }} AuthSession
+ * `zoneIds` provient exclusivement du JWT vérifié.
+ * `role` / `pharmacyId` / `email` proviennent de la DB.
+ * @typedef {{
+ *   userId: string,
+ *   pharmacyId: string,
+ *   role: string,
+ *   email: string,
+ *   zoneIds: number[],
+ * }} AuthSession
  */
 
 /**
@@ -338,10 +366,15 @@ export async function loadAuthUser(userId) {
 
 /**
  * Vérification cryptographique du JWT uniquement (signature + expiration).
- * Ne lit pas la base. Extrait `sub` + `session_version` (legacy absent → 0).
+ * Ne lit pas la base. Extrait `sub` + `session_version` (legacy absent → 0)
+ * + `zone_ids` (absent / invalide → rejet).
  *
  * @param {string | undefined} token
- * @returns {Promise<{ userId: string, sessionVersion: number } | null>}
+ * @returns {Promise<{
+ *   userId: string,
+ *   sessionVersion: number,
+ *   zoneIds: number[],
+ * } | null>}
  */
 export async function verifyToken(token) {
   if (!token) return null
@@ -351,7 +384,13 @@ export async function verifyToken(token) {
     if (!userId) return null
     const sessionVersion = parseJwtSessionVersion(payload.session_version)
     if (sessionVersion === null) return null
-    return { userId: String(userId), sessionVersion }
+    const zoneIds = parseJwtZoneIds(payload.zone_ids)
+    if (zoneIds === null) return null
+    return {
+      userId: String(userId),
+      sessionVersion,
+      zoneIds,
+    }
   } catch {
     return null
   }
@@ -360,6 +399,7 @@ export async function verifyToken(token) {
 /**
  * JWT crypto puis relecture DB → contexte auth actuel.
  * Les claims role / pharmacy_id / email du JWT sont ignorés.
+ * `zone_ids` est lu exclusivement depuis le JWT vérifié.
  * `session_version` JWT doit correspondre à la valeur DB (strict).
  * `is_active` doit être strictement `true` (fail-closed).
  * Ne consulte pas `pharmacies.status` (réservé au login / requireActiveTrial).
@@ -386,8 +426,11 @@ export async function resolveAuthSession(token) {
     pharmacyId: user.pharmacy_id,
     role: user.role,
     email: user.email,
+    zoneIds: claims.zoneIds,
   }
 }
+
+export { ZONE_IDS_CLAIM_INVALID_MESSAGE }
 
 /** @type {null | ((userId: string) => Promise<boolean>)} */
 let bumpSessionVersionOverride = null

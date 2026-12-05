@@ -124,6 +124,7 @@ describe('resolveAuthSession (unité)', () => {
       pharmacyId: PHARMACY_A,
       role: 'staff',
       email: 'user@db.local',
+      zoneIds: [],
     })
   })
 
@@ -267,18 +268,48 @@ describe('resolveAuthSession — session_version', () => {
     assert.equal(session.userId, USER_ID)
   })
 
-  it('2. JWT sans claim + DB version 0 → accepté (legacy)', async () => {
+  it('2. JWT sans session_version mais avec zone_ids + DB 0 → accepté (legacy version)', async () => {
     setAuthUserFinderForTests(async () => dbUser({ session_version: 0 }))
-    const token = await signLegacyJwt()
+    const secret = new TextEncoder().encode(process.env.JWT_SECRET)
+    const token = await new SignJWT({
+      pharmacy_id: PHARMACY_A,
+      role: 'admin',
+      email: 'old@jwt.local',
+      zone_ids: [],
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(USER_ID)
+      .setIssuedAt()
+      .setExpirationTime('7d')
+      .sign(secret)
     const claims = await verifyToken(token)
     assert.equal(claims?.sessionVersion, 0)
+    assert.deepEqual(claims?.zoneIds, [])
     const session = await resolveAuthSession(token)
     assert.ok(session)
   })
 
-  it('3. JWT sans claim + DB version 1 → refusé', async () => {
-    setAuthUserFinderForTests(async () => dbUser({ session_version: 1 }))
+  it('2b. JWT sans zone_ids → refusé (reconnexion unique post-déploiement)', async () => {
+    setAuthUserFinderForTests(async () => dbUser({ session_version: 0 }))
     const token = await signLegacyJwt()
+    assert.equal(await verifyToken(token), null)
+    assert.equal(await resolveAuthSession(token), null)
+  })
+
+  it('3. JWT sans claim session_version + DB version 1 → refusé', async () => {
+    setAuthUserFinderForTests(async () => dbUser({ session_version: 1 }))
+    const secret = new TextEncoder().encode(process.env.JWT_SECRET)
+    const token = await new SignJWT({
+      pharmacy_id: PHARMACY_A,
+      role: 'admin',
+      email: 'old@jwt.local',
+      zone_ids: [],
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(USER_ID)
+      .setIssuedAt()
+      .setExpirationTime('7d')
+      .sign(secret)
     assert.equal(await resolveAuthSession(token), null)
   })
 
@@ -304,6 +335,7 @@ describe('resolveAuthSession — session_version', () => {
         role: 'admin',
         email: 'x@y.z',
         session_version: bad,
+        zone_ids: [],
       })
         .setProtectedHeader({ alg: 'HS256' })
         .setSubject(USER_ID)
@@ -363,6 +395,7 @@ describe('resolveAuthSession — session_version', () => {
       pharmacyId: PHARMACY_B,
       role: 'staff',
       email: 'db@local',
+      zoneIds: [],
     })
   })
 
@@ -618,6 +651,7 @@ describe('requireAuth → resolveAuthSession (HTTP réel)', () => {
       pharmacyId: PHARMACY_B,
       role: 'admin',
       email: 'cookie@db.local',
+      zoneIds: [],
     })
   })
 

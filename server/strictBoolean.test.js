@@ -25,6 +25,7 @@ import {
   updateTeamMember,
 } from './team.js'
 
+const ADMIN_ZONE_SCOPE = Object.freeze({ isAdmin: true, zoneIds: [] })
 const PHARMACY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const USER_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const ADMIN_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -194,11 +195,11 @@ describe('F-04 — is_verified (zones / scans) : pas d’écriture DB si invalid
     installVerifiedDbMock([
       { id: ZONE_ID, nom_zone: 'A', is_verified: true },
     ])
-    await setZoneVerified(PHARMACY_ID, ZONE_ID, true)
+    await setZoneVerified(PHARMACY_ID, ZONE_ID, true, ADMIN_ZONE_SCOPE)
     installVerifiedDbMock([
       { id: ZONE_ID, nom_zone: 'A', is_verified: false },
     ])
-    await setZoneVerified(PHARMACY_ID, ZONE_ID, false)
+    await setZoneVerified(PHARMACY_ID, ZONE_ID, false, ADMIN_ZONE_SCOPE)
     assert.equal(dbCalls.withPharmacy, 1)
   })
 
@@ -232,9 +233,9 @@ describe('F-04 — is_verified (zones / scans) : pas d’écriture DB si invalid
 
   it('setScanVerified : true et false acceptés', async () => {
     installVerifiedDbMock([{ id: SCAN_ID, is_verified: true }])
-    await setScanVerified(PHARMACY_ID, SCAN_ID, true)
+    await setScanVerified(PHARMACY_ID, SCAN_ID, true, ADMIN_ZONE_SCOPE)
     installVerifiedDbMock([{ id: SCAN_ID, is_verified: false }])
-    await setScanVerified(PHARMACY_ID, SCAN_ID, false)
+    await setScanVerified(PHARMACY_ID, SCAN_ID, false, ADMIN_ZONE_SCOPE)
     assert.equal(dbCalls.withPharmacy, 1)
   })
 
@@ -302,6 +303,7 @@ describe('F-04 — nomManuel (saveScan) : facultatif, strict si présent', () =>
     zoneId: ZONE_ID,
     typeProduit: 'medicament',
     userId: USER_ID,
+    zoneScope: ADMIN_ZONE_SCOPE,
   }
 
   it('true et false acceptés', async () => {

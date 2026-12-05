@@ -244,6 +244,7 @@ describe('non-régression normalizeScanGtin via saveScan', () => {
         datePeremption: '2027-06-01',
         zoneId: 1,
         nomManuel: false,
+        zoneScope: { isAdmin: true, zoneIds: [] },
       })
       assert.equal(withPharmacy, 1)
 
@@ -255,6 +256,7 @@ describe('non-régression normalizeScanGtin via saveScan', () => {
             datePeremption: '2027-06-01',
             zoneId: 1,
             nomManuel: false,
+            zoneScope: { isAdmin: true, zoneIds: [] },
           }),
         (err) => {
           assert.equal(err.status, 400)

@@ -16,6 +16,8 @@ import {
 } from './productLogic.js'
 import { HttpError } from './httpError.js'
 
+const ADMIN_ZONE_SCOPE = Object.freeze({ isAdmin: true, zoneIds: [] })
+
 const PHARMACY_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const PHARMACY_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 
@@ -190,6 +192,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
     installDbMock({ countTotal: 2, pageRows: rows })
 
     const page = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       status: 'all',
@@ -216,6 +219,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
   it('taille de page personnalisée (ex. 25)', async () => {
     installDbMock({ countTotal: 40, pageRows: [makeScanRow(1)] })
     const page = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       limit: 25,
@@ -232,6 +236,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
   it('plafonne à 200 même si le client demande plus', async () => {
     installDbMock({ countTotal: 500, pageRows: [] })
     const page = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       limit: 10_000,
@@ -245,6 +250,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
   it('absence de résultats', async () => {
     installDbMock({ countTotal: 0, pageRows: [] })
     const page = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       status: 'all',
@@ -265,6 +271,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
     await assert.rejects(
       () =>
         listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
           year: 2027,
           month: 6,
           status: 'all',
@@ -283,6 +290,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
 
     installDbMock({ countTotal: 5, pageRows: all.slice(0, 2) })
     const page1 = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       limit: 2,
@@ -293,6 +301,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
 
     installDbMock({ countTotal: 5, pageRows: all.slice(2, 4) })
     const page2 = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       limit: 2,
@@ -303,6 +312,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
 
     installDbMock({ countTotal: 5, pageRows: all.slice(4, 5) })
     const page3 = await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       limit: 2,
@@ -323,6 +333,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
   it('tri stable : ORDER BY inclut s.id', async () => {
     installDbMock({ countTotal: 1, pageRows: [makeScanRow(1)] })
     await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       status: 'all',
@@ -335,6 +346,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
   it('isolation : pharmacyId de session uniquement (pas de param client)', async () => {
     installDbMock({ countTotal: 0, pageRows: [] })
     await listExpiryChecks(PHARMACY_A, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       status: 'all',
@@ -352,6 +364,7 @@ describe('F-07 — listExpiryChecks pagination', () => {
   it('paramètres de pagination ne changent pas le tenant', async () => {
     installDbMock({ countTotal: 0, pageRows: [] })
     await listExpiryChecks(PHARMACY_B, {
+      zoneScope: ADMIN_ZONE_SCOPE,
       year: 2027,
       month: 6,
       limit: 200,
@@ -375,6 +388,7 @@ describe('F-07 — agrégats zones', () => {
     const summary = await listExpiryCheckZoneStats(PHARMACY_A, {
       year: 2027,
       month: 6,
+      zoneScope: ADMIN_ZONE_SCOPE,
     })
     assert.equal(summary.total, 20)
     assert.equal(summary.pending, 13)
@@ -390,6 +404,7 @@ describe('F-07 — agrégats zones', () => {
     const summary = await listExpiryCheckZoneStats(PHARMACY_A, {
       year: 2027,
       month: 1,
+      zoneScope: ADMIN_ZONE_SCOPE,
     })
     assert.deepEqual(summary, { zones: [], total: 0, pending: 0 })
   })
@@ -401,7 +416,7 @@ describe('F-07 — setScanVerified (non-régression actions)', () => {
     installDbMock({
       pageRows: [{ id: scanId, is_verified: true }],
     })
-    const result = await setScanVerified(PHARMACY_A, scanId, true)
+    const result = await setScanVerified(PHARMACY_A, scanId, true, ADMIN_ZONE_SCOPE)
     assert.equal(result.id, scanId)
     assert.equal(result.is_verified, true)
     assert.equal(dbState.withPharmacyCalls[0].pharmacyId, PHARMACY_A)

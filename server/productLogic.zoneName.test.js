@@ -13,6 +13,8 @@ import {
 } from './productLogic.js'
 import { HttpError } from './httpError.js'
 
+const ADMIN_ZONE_SCOPE = Object.freeze({ isAdmin: true, zoneIds: [] })
+
 const PHARMACY_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const PHARMACY_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const ZONE_ID = 7
@@ -207,7 +209,7 @@ describe('F-05 — createZone', () => {
 
 describe('F-05 — renameZone', () => {
   it('renomme avec un nom valide', async () => {
-    const zone = await renameZone(PHARMACY_A, ZONE_ID, 'Nouveau')
+    const zone = await renameZone(PHARMACY_A, ZONE_ID, 'Nouveau', ADMIN_ZONE_SCOPE)
     assert.equal(zone.nom_zone, 'Nouveau')
     assert.equal(dbState.withPharmacyCalls, 1)
     assert.equal(dbState.lastPharmacyId, PHARMACY_A)
@@ -215,12 +217,12 @@ describe('F-05 — renameZone', () => {
 
   it('accepte un nom de 100 caractères', async () => {
     const nom = 'd'.repeat(100)
-    const zone = await renameZone(PHARMACY_A, ZONE_ID, nom)
+    const zone = await renameZone(PHARMACY_A, ZONE_ID, nom, ADMIN_ZONE_SCOPE)
     assert.equal(zone.nom_zone, nom)
   })
 
   it('trim avant mise à jour', async () => {
-    const zone = await renameZone(PHARMACY_A, ZONE_ID, '  Rayon B  ')
+    const zone = await renameZone(PHARMACY_A, ZONE_ID, '  Rayon B  ', ADMIN_ZONE_SCOPE)
     assert.equal(zone.nom_zone, 'Rayon B')
     assert.equal(dbState.lastValues?.[0], 'Rayon B')
   })
@@ -228,7 +230,7 @@ describe('F-05 — renameZone', () => {
   it('rejette 101 caractères : aucune écriture, nom inchangé', async () => {
     const before = dbState.zoneRow.nom_zone
     await assert.rejects(
-      () => renameZone(PHARMACY_A, ZONE_ID, 'e'.repeat(101)),
+      () => renameZone(PHARMACY_A, ZONE_ID, 'e'.repeat(101), ADMIN_ZONE_SCOPE),
       (err) => {
         assertHttp400(err, /100/)
         return true
@@ -243,7 +245,7 @@ describe('F-05 — renameZone', () => {
       dbState.zoneRow.nom_zone = 'Original'
       dbState.withPharmacyCalls = 0
       await assert.rejects(
-        () => renameZone(PHARMACY_A, ZONE_ID, bad),
+        () => renameZone(PHARMACY_A, ZONE_ID, bad, ADMIN_ZONE_SCOPE),
         (err) => {
           assert.ok(err instanceof HttpError && err.status === 400)
           return true
@@ -277,7 +279,7 @@ describe('F-05 — renameZone', () => {
       ),
     })
     await assert.rejects(
-      () => renameZone(PHARMACY_A, ZONE_ID, 'Déjà pris'),
+      () => renameZone(PHARMACY_A, ZONE_ID, 'Déjà pris', ADMIN_ZONE_SCOPE),
       (err) =>
         err instanceof HttpError &&
         err.status === 409 &&
