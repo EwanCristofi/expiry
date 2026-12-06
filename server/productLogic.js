@@ -784,6 +784,33 @@ export async function listLaboratoires(pharmacyId, zoneScope = null) {
 }
 
 /**
+ * Nombre de scans non vérifiés déjà périmés (date_peremption ≤ aujourd’hui).
+ * Respecte le périmètre zones (admin = toute la pharmacie).
+ * @param {string} pharmacyId
+ * @param {ZoneScope | null} [zoneScope]
+ * @returns {Promise<number>}
+ */
+export async function countOverdueUnverifiedScans(
+  pharmacyId,
+  zoneScope = null,
+) {
+  const scope = effectiveZoneScope(zoneScope)
+  const [rows] = await withPharmacyImpl(pharmacyId, [
+    sqlImpl`
+      SELECT COUNT(*)::int AS count
+      FROM scans s
+      WHERE s.is_verified = FALSE
+        AND s.date_peremption <= CURRENT_DATE
+        AND (
+          ${scope.isAdmin}::boolean
+          OR s.zone_id = ANY(${scope.zoneIds}::int[])
+        )
+    `,
+  ])
+  return Number(rows?.[0]?.count ?? 0)
+}
+
+/**
  * Agrégats par zone pour un mois de péremption (périmètre pharmacie RLS).
  * Calculés sur l'ensemble du mois, indépendamment de la pagination.
  * @param {string} pharmacyId

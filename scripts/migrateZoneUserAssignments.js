@@ -7,6 +7,11 @@ import { CliSafeError, logCliFailure } from './cliSafeError.js'
 
 export const CONFIRM_VALUE = 'ZONE_USER_ASSIGNMENTS'
 export const REQUIRED_CONFIRM_ENV = 'CONFIRM'
+/** Hôte Neon Production autorisé — comparaison exacte uniquement (pas de suffixe / sous-chaîne). */
+export const ALLOWED_PRODUCTION_HOSTNAME =
+  'ep-crimson-unit-b9zox3wx-pooler.c-7.eu-central-1.aws.neon.tech'
+/** Base Neon Production autorisée — comparaison exacte. */
+export const ALLOWED_PRODUCTION_DATABASE = 'neondb'
 const SCRIPT = 'migrateZoneUserAssignments'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -69,6 +74,26 @@ export function parseDatabaseTarget(databaseUrl) {
   }
 
   return { hostname, database }
+}
+
+/**
+ * Refuse toute cible dont l'hôte OU la base n'est pas exactement la Production Neon autorisée.
+ * Aucun contournement par variable d'environnement.
+ *
+ * @param {{ hostname: string, database: string }} target
+ */
+export function assertAllowedProductionTarget(target) {
+  const hostname = String(target?.hostname ?? '')
+  const database = String(target?.database ?? '')
+  if (
+    hostname !== ALLOWED_PRODUCTION_HOSTNAME ||
+    database !== ALLOWED_PRODUCTION_DATABASE
+  ) {
+    throw new CliSafeError(
+      `Cible refusée : host=${hostname} database=${database} n’est pas le Neon Production autorisé (attendu host=${ALLOWED_PRODUCTION_HOSTNAME} database=${ALLOWED_PRODUCTION_DATABASE}). Aucune requête SQL n’a été envoyée.`,
+      { code: 'TARGET_NOT_ALLOWED', step: 'target' },
+    )
+  }
 }
 
 /**
@@ -183,8 +208,9 @@ export async function runZoneUserAssignmentsMigration(options = {}) {
 
   const databaseUrl = requireDatabaseUrl(env)
   const target = parseDatabaseTarget(databaseUrl)
+  assertAllowedProductionTarget(target)
 
-  log('⏳ Migration zone_user_assignments')
+  log('⏳ Migration zone_user_assignments — Production')
   log(`   Cible : host=${target.hostname} database=${target.database}`)
   log('   Action : table + RLS + FK composites zone/user ↔ pharmacy')
   log('   Impact : aucune affectation créée ; zones restent partagées')

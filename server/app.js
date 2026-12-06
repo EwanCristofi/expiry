@@ -34,6 +34,7 @@ import { resolveSessionToken } from './sessionToken.js'
 import {
   bulkCreateZones,
   cleanupExpiredScans,
+  countOverdueUnverifiedScans as countOverdueUnverifiedScansImported,
   createZone,
   deleteScan as deleteScanImported,
   deleteZone as deleteZoneImported,
@@ -96,6 +97,8 @@ let searchScans = searchScansImported
 let listExpiryChecks = listExpiryChecksImported
 /** @type {typeof listExpiryCheckZoneStatsImported} */
 let listExpiryCheckZoneStats = listExpiryCheckZoneStatsImported
+/** @type {typeof countOverdueUnverifiedScansImported} */
+let countOverdueUnverifiedScans = countOverdueUnverifiedScansImported
 /** @type {typeof resolveProductNameImported} */
 let resolveProductName = resolveProductNameImported
 /** @type {typeof renameZoneImported} */
@@ -127,6 +130,7 @@ export function setLoginZoneIdsResolverForTests(fn) {
  *   searchScans?: typeof searchScansImported,
  *   listExpiryChecks?: typeof listExpiryChecksImported,
  *   listExpiryCheckZoneStats?: typeof listExpiryCheckZoneStatsImported,
+ *   countOverdueUnverifiedScans?: typeof countOverdueUnverifiedScansImported,
  *   resolveProductName?: typeof resolveProductNameImported,
  *   renameZone?: typeof renameZoneImported,
  *   setZoneVerified?: typeof setZoneVerifiedImported,
@@ -141,6 +145,7 @@ export function setZoneIdQueryRouteFnsForTests(overrides) {
     searchScans = searchScansImported
     listExpiryChecks = listExpiryChecksImported
     listExpiryCheckZoneStats = listExpiryCheckZoneStatsImported
+    countOverdueUnverifiedScans = countOverdueUnverifiedScansImported
     resolveProductName = resolveProductNameImported
     renameZone = renameZoneImported
     setZoneVerified = setZoneVerifiedImported
@@ -158,6 +163,9 @@ export function setZoneIdQueryRouteFnsForTests(overrides) {
   }
   if (overrides.listExpiryCheckZoneStats !== undefined) {
     listExpiryCheckZoneStats = overrides.listExpiryCheckZoneStats
+  }
+  if (overrides.countOverdueUnverifiedScans !== undefined) {
+    countOverdueUnverifiedScans = overrides.countOverdueUnverifiedScans
   }
   if (overrides.resolveProductName !== undefined) {
     resolveProductName = overrides.resolveProductName
@@ -767,6 +775,24 @@ app.get(
       return c.json(summary)
     } catch (err) {
       return respondError(c, err, 'api/expiry-checks/summary')
+    }
+  },
+)
+
+app.get(
+  '/api/expiry-checks/overdue',
+  requireAuth,
+  requireActiveTrial,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const count = await countOverdueUnverifiedScans(
+        auth.pharmacyId,
+        resolveZoneScope(auth),
+      )
+      return c.json({ count })
+    } catch (err) {
+      return respondError(c, err, 'api/expiry-checks/overdue')
     }
   },
 )

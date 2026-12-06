@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bolt, Download, LayoutDashboard, LogOut, Search } from 'lucide-react'
-import { Navigate, Route, Routes, useNavigate } from 'react-router-dom'
+import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router-dom'
 import ConfirmScanModal from './components/ConfirmScanModal.jsx'
 import ExpiryControlView from './components/ExpiryControlView.jsx'
 import ExportPdfModal from './components/ExportPdfModal.jsx'
@@ -8,6 +14,7 @@ import LoginForm from './components/LoginForm.jsx'
 import ManualEntryModal from './components/ManualEntryModal.jsx'
 import Scanner from './components/Scanner.jsx'
 import SearchModal from './components/SearchModal.jsx'
+import OverdueBanner from './components/OverdueBanner.jsx'
 import TrialBanner, {
   remainingTrialDays,
 } from './components/TrialBanner.jsx'
@@ -44,6 +51,7 @@ function readStoredZoneId() {
 function Dashboard() {
   const { pharmacy, user, logout } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const suspended = pharmacy?.status === 'SUSPENDED'
   const trialExpired =
     !suspended &&
@@ -74,6 +82,12 @@ function Dashboard() {
   const [controlRefreshKey, setControlRefreshKey] = useState(0)
   const busyRef = useRef(false)
   const lastScanSourceRef = useRef('wedge')
+
+  useEffect(() => {
+    if (!location.state?.openControl) return
+    setViewMode('control')
+    navigate('/', { replace: true, state: {} })
+  }, [location.state, navigate])
 
   const requestCameraResume = useCallback(() => {
     if (lastScanSourceRef.current !== 'camera') return
@@ -417,6 +431,11 @@ function Dashboard() {
       }`}
     >
       <TrialBanner />
+      <OverdueBanner
+        enabled={!accessBlocked}
+        refreshKey={`${viewMode}-${controlRefreshKey}`}
+        onAction={() => setViewMode('control')}
+      />
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 px-4 py-5">
           <div>

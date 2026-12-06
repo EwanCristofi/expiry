@@ -1,5 +1,6 @@
-import { NavLink, Outlet, Link } from 'react-router-dom'
+import { NavLink, Outlet, Link, useNavigate } from 'react-router-dom'
 import { ArrowLeft } from 'lucide-react'
+import OverdueBanner from '../../components/OverdueBanner.jsx'
 import TrialBanner from '../../components/TrialBanner.jsx'
 import { useAuth } from '../../contexts/AuthContext.jsx'
 
@@ -12,11 +13,15 @@ const tabClass = ({ isActive }) =>
 
 export default function SettingsLayout() {
   const { pharmacy, user } = useAuth()
+  const navigate = useNavigate()
   const isAdmin = String(user?.role || '').toLowerCase() === 'admin'
 
   return (
     <div className="min-h-dvh bg-slate-50 text-slate-900">
       <TrialBanner />
+      <OverdueBanner
+        onAction={() => navigate('/', { state: { openControl: true } })}
+      />
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 px-4 py-5">
           <div>

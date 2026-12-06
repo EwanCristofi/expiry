@@ -148,6 +148,15 @@ export async function listExpiryCheckSummary({ year, month }) {
 }
 
 /**
+ * Nombre de produits non vérifiés déjà périmés (date ≤ aujourd’hui).
+ * @returns {Promise<number>}
+ */
+export async function countOverdueUnverifiedScans() {
+  const data = await apiFetch('/api/expiry-checks/overdue')
+  return Number(data.count ?? 0)
+}
+
+/**
  * Liste paginée des scans à contrôler pour un mois / une zone.
  * @returns {Promise<{
  *   items: Array<object>,
