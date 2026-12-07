@@ -7,7 +7,10 @@ import {
   GTIN_PATTERN,
   hasValidGtinCheckDigit,
 } from '../server/gtinCheckDigit.js'
-import { withUtf8ClientEncoding } from '../server/encoding.js'
+import {
+  decodeImportBuffer,
+  withUtf8ClientEncoding,
+} from '../server/encoding.js'
 import { CliSafeError, logCliFailure } from './cliSafeError.js'
 
 const SCRIPT = 'importParapharma'
@@ -140,7 +143,7 @@ export async function importCustomParapharma(options = {}) {
   }
 
   console.log('⏳ Lecture de votre fichier de parapharmacie...')
-  const fileContent = fs.readFileSync(csvPath, 'utf-8')
+  const fileContent = decodeImportBuffer(fs.readFileSync(csvPath))
   const { records, stats } = parseParapharmaCatalogue(fileContent)
 
   console.log('📊 Bilan parsing catalogue')

@@ -76,22 +76,41 @@ export function fixMojibake(value) {
 }
 
 /**
- * Décode un buffer BDPM : UTF-8 si valide, sinon Windows-1252 (CIS historique).
+ * Décode un buffer d’import (BDPM, catalogue parapharma, etc.) :
+ * UTF-8 strict si valide (BOM `EF BB BF` retiré), sinon Windows-1252,
+ * puis normalisation Unicode NFC (évite `\uFFFD` issus d’un décodage UTF-8 laxiste).
+ *
  * `CIS_bdpm.txt` → ISO-8859-1 / Windows-1252
  * `CIS_CIP_bdpm.txt` → UTF-8 (forcer Latin-1 produit "polyÃ©thylÃ¨ne")
  *
  * @param {ArrayBuffer | Buffer | Uint8Array} input
  * @returns {string}
  */
-export function decodeBdpmBuffer(input) {
-  const bytes =
+export function decodeImportBuffer(input) {
+  let bytes =
     input instanceof Buffer
       ? input
       : Buffer.from(input instanceof ArrayBuffer ? new Uint8Array(input) : input)
 
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  } catch {
-    return iconv.decode(bytes, 'win1252')
+  // BOM UTF-8 (EF BB BF) — retiré avant le décodage pour ne pas laisser U+FEFF
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    bytes = bytes.subarray(3)
   }
+
+  let text
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    text = iconv.decode(bytes, 'win1252')
+  }
+
+  return text.normalize('NFC')
 }
+
+/** Alias historique (import BDPM) de {@link decodeImportBuffer}. */
+export const decodeBdpmBuffer = decodeImportBuffer

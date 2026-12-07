@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
+import iconv from 'iconv-lite'
 import {
   formatParapharmaImportSummary,
   importCustomParapharma,
@@ -17,6 +18,10 @@ import {
   SCAN_GTIN_CHECK_DIGIT_INVALID_MESSAGE,
   setSaveScanDbForTests,
 } from '../server/productLogic.js'
+
+/** Accents FR + caractères spéciaux : é è à ç œ ’ */
+const ACCENTED_NAME = 'Crème d’été à l’œillet — ça s’achète'
+const VALID_GTIN = '3400930000007'
 
 describe('parseParapharmaCatalogue — GTIN valides', () => {
   const validRows = [
@@ -149,6 +154,90 @@ describe('parseParapharmaCatalogue — CSV / compteurs', () => {
     assert.equal(typeof parseParapharmaCatalogue, 'function')
     assert.equal(hasValidGtinCheckDigit('3400930000007'), true)
     assert.equal(hasValidGtinCheckDigit('3400930000000'), false)
+  })
+})
+
+describe('importCustomParapharma — encodage fichier (UTF-8 / BOM / Windows-1252)', () => {
+  /** @type {string} */
+  let tempDir
+
+  before(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'import-parapharma-enc-'))
+  })
+
+  after(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  /**
+   * @param {string} fileName
+   * @param {Buffer} bytes
+   */
+  async function importFromBytes(fileName, bytes) {
+    const csvPath = path.join(tempDir, fileName)
+    fs.writeFileSync(csvPath, bytes)
+    let queryCalls = 0
+    const sqlMock = {
+      query: async () => {
+        queryCalls += 1
+        return { rowCount: 1 }
+      },
+    }
+    const result = await importCustomParapharma({ csvPath, sql: sqlMock })
+    return { result, queryCalls }
+  }
+
+  it('préserve les accents depuis un CSV UTF-8', async () => {
+    const csv = `AMM;LIBELLEARTICLE\n${VALID_GTIN};${ACCENTED_NAME}\n`
+    const { result, queryCalls } = await importFromBytes(
+      'catalogue-utf8.csv',
+      Buffer.from(csv, 'utf8'),
+    )
+    assert.equal(result.records.length, 1)
+    assert.equal(result.records[0].nomProduit, ACCENTED_NAME.normalize('NFC'))
+    assert.equal(result.records[0].nomProduit.includes('\uFFFD'), false)
+    assert.equal(queryCalls, 1)
+    assert.equal(result.insertedCount, 1)
+  })
+
+  it('ignore le BOM UTF-8 et conserve les accents', async () => {
+    const body = `AMM;LIBELLEARTICLE\n${VALID_GTIN};${ACCENTED_NAME}\n`
+    const withBom = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(body, 'utf8'),
+    ])
+    const { result, queryCalls } = await importFromBytes(
+      'catalogue-utf8-bom.csv',
+      withBom,
+    )
+    assert.equal(result.stats.skippedHeader, 1)
+    assert.equal(result.records.length, 1)
+    assert.equal(result.records[0].nomProduit, ACCENTED_NAME.normalize('NFC'))
+    assert.equal(result.records[0].nomProduit.includes('\uFFFD'), false)
+    assert.notEqual(result.records[0].nomProduit.charCodeAt(0), 0xfeff)
+    assert.equal(queryCalls, 1)
+  })
+
+  it('décode un CSV Windows-1252 sans \\uFFFD', async () => {
+    const csv = `AMM;LIBELLEARTICLE\n${VALID_GTIN};${ACCENTED_NAME}\n`
+    const winBytes = iconv.encode(csv, 'win1252')
+    assert.equal(winBytes.toString('utf8').includes('\uFFFD'), true)
+
+    const { result, queryCalls } = await importFromBytes(
+      'catalogue-win1252.csv',
+      winBytes,
+    )
+    assert.equal(result.records.length, 1)
+    assert.equal(result.records[0].gtin, VALID_GTIN)
+    assert.equal(result.records[0].nomProduit, ACCENTED_NAME.normalize('NFC'))
+    assert.equal(result.records[0].nomProduit.includes('\uFFFD'), false)
+    assert.match(result.records[0].nomProduit, /é/)
+    assert.match(result.records[0].nomProduit, /è/)
+    assert.match(result.records[0].nomProduit, /à/)
+    assert.match(result.records[0].nomProduit, /ç/)
+    assert.match(result.records[0].nomProduit, /œ/)
+    assert.match(result.records[0].nomProduit, /’/)
+    assert.equal(queryCalls, 1)
   })
 })
 

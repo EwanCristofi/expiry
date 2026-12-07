@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownAZ,
   Check,
+  ExclamationMark,
   Eye,
   EyeOff,
   CalendarClock,
@@ -502,14 +503,14 @@ export default function ExpiryControlView({
                         className={`flex size-11 shrink-0 items-center justify-center rounded-full border-2 transition ${
                           verified
                             ? 'border-slate-300 bg-slate-200 text-slate-500'
-                            : 'border-teal-600 bg-teal-50 text-teal-700'
+                            : 'border-orange-600 bg-orange-50 text-teal-700'
                         }`}
                         aria-hidden
                       >
                         {verified ? (
                           <RotateCcw className="size-4" />
                         ) : (
-                          <Check className="size-5" strokeWidth={2.5} />
+                          <ExclamationMark className="size-5" strokeWidth={2.5} />
                         )}
                       </span>
 
