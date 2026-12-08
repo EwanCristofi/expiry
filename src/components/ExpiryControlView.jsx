@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownAZ,
+  ChevronDown,
   Eye,
   EyeOff,
   CalendarClock,
@@ -47,6 +48,12 @@ function formatExpiryDate(isoDate) {
   return `${d}/${m}/${y}`
 }
 
+/** Libellé zone + compteur pending (masqué si 0). */
+function formatZonePendingLabel(name, pending) {
+  const count = Number(pending) || 0
+  return count > 0 ? `${name} (${count})` : name
+}
+
 /**
  * Contrôle terrain : mois → zone (agrégats serveur) → liste paginée.
  *
@@ -82,7 +89,9 @@ export default function ExpiryControlView({
   const [loadingList, setLoadingList] = useState(false)
   const [pendingIds, setPendingIds] = useState(() => new Set())
   const [zoneReady, setZoneReady] = useState(false)
+  const [zoneMenuOpen, setZoneMenuOpen] = useState(false)
   const didApplyInitialZone = useRef(false)
+  const zoneSelectRef = useRef(null)
 
   useEffect(() => {
     if (zonesLoading) return
@@ -95,8 +104,27 @@ export default function ExpiryControlView({
     setSort('date')
     setOffset(0)
     setZoneId(null)
+    setZoneMenuOpen(false)
     didApplyInitialZone.current = false
   }
+
+  useEffect(() => {
+    if (!zoneMenuOpen) return
+    function handlePointerDown(event) {
+      if (!zoneSelectRef.current?.contains(event.target)) {
+        setZoneMenuOpen(false)
+      }
+    }
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') setZoneMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [zoneMenuOpen])
 
   const loadSummary = useCallback(async () => {
     if (!zoneReady || zonesLoading) return
@@ -301,6 +329,26 @@ export default function ExpiryControlView({
   const hasProductsThisMonth = totalForMonth > 0
   const loading = loadingSummary || loadingList
 
+  const selectedZone = useMemo(() => {
+    if (zoneId == null) return null
+    return zonesWithProducts.find((z) => z.id === zoneId) ?? null
+  }, [zoneId, zonesWithProducts])
+
+  const zoneTriggerPending =
+    selectedZone == null ? summary.pending : selectedZone.pending
+  const zoneTriggerLabel = !hasProductsThisMonth
+    ? 'Aucune zone pour ce mois'
+    : selectedZone == null
+      ? formatZonePendingLabel('Toutes les zones', summary.pending)
+      : formatZonePendingLabel(selectedZone.nom_zone, selectedZone.pending)
+  const zoneSelectDisabled = zonesLoading || !hasProductsThisMonth
+
+  function selectControlZone(nextZoneId) {
+    setZoneId(nextZoneId)
+    setOffset(0)
+    setZoneMenuOpen(false)
+  }
+
   return (
     <div className="flex w-full max-w-3xl flex-col gap-3">
       <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm sm:p-4">
@@ -368,36 +416,76 @@ export default function ExpiryControlView({
         </div>
 
         {/* Ligne 3 — zones (agrégats serveur du mois) */}
-        <div className="mt-2">
-          <label className="sr-only" htmlFor="control-zone-select">
+        <div className="relative mt-2" ref={zoneSelectRef}>
+          <span className="sr-only" id="control-zone-select-label">
             Zone
-          </label>
-          <select
+          </span>
+          <button
+            type="button"
             id="control-zone-select"
-            value={zoneId == null ? '' : String(zoneId)}
-            disabled={zonesLoading || !hasProductsThisMonth}
-            onChange={(e) => {
-              const value = e.target.value
-              setZoneId(value === '' ? null : Number(value))
-              setOffset(0)
-            }}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/20 disabled:bg-slate-50 disabled:text-slate-400"
+            aria-labelledby="control-zone-select-label"
+            aria-haspopup="listbox"
+            aria-expanded={zoneMenuOpen}
+            disabled={zoneSelectDisabled}
+            onClick={() => setZoneMenuOpen((open) => !open)}
+            className={`flex w-full items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-left text-sm outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/20 disabled:bg-slate-50 disabled:text-slate-400 ${
+              zoneTriggerPending > 0
+                ? 'font-bold text-slate-900'
+                : 'font-medium text-slate-900'
+            }`}
           >
-            {hasProductsThisMonth ? (
-              <>
-                <option value="">
-                  Toutes les zones ({totalForMonth})
-                </option>
-                {zonesWithProducts.map((zone) => (
-                  <option key={zone.id} value={zone.id}>
-                    {zone.nom_zone} ({zone.total})
-                  </option>
-                ))}
-              </>
-            ) : (
-              <option value="">Aucune zone pour ce mois</option>
-            )}
-          </select>
+            <span className="min-w-0 truncate">{zoneTriggerLabel}</span>
+            <ChevronDown
+              className={`size-4 shrink-0 text-slate-500 transition ${
+                zoneMenuOpen ? 'rotate-180' : ''
+              }`}
+              aria-hidden
+            />
+          </button>
+          {zoneMenuOpen && hasProductsThisMonth ? (
+            <ul
+              role="listbox"
+              aria-labelledby="control-zone-select-label"
+              className="absolute z-20 mt-1 max-h-64 w-full overflow-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg"
+            >
+              <li role="presentation">
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={zoneId == null}
+                  onClick={() => selectControlZone(null)}
+                  className={`flex w-full px-3 py-2 text-left text-sm hover:bg-slate-50 ${
+                    summary.pending > 0
+                      ? 'font-bold text-slate-900'
+                      : 'font-medium text-slate-700'
+                  } ${zoneId == null ? 'bg-teal-50' : ''}`}
+                >
+                  {formatZonePendingLabel('Toutes les zones', summary.pending)}
+                </button>
+              </li>
+              {zonesWithProducts.map((zone) => {
+                const pending = Number(zone.pending) || 0
+                const selected = zoneId === zone.id
+                return (
+                  <li key={zone.id} role="presentation">
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onClick={() => selectControlZone(zone.id)}
+                      className={`flex w-full px-3 py-2 text-left text-sm hover:bg-slate-50 ${
+                        pending > 0
+                          ? 'font-bold text-slate-900'
+                          : 'font-medium text-slate-700'
+                      } ${selected ? 'bg-teal-50' : ''}`}
+                    >
+                      {formatZonePendingLabel(zone.nom_zone, pending)}
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          ) : null}
         </div>
       </section>
 
