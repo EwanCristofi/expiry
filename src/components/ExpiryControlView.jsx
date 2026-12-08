@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownAZ,
-  Check,
-  ExclamationMark,
   Eye,
   EyeOff,
   CalendarClock,
@@ -491,7 +489,7 @@ export default function ExpiryControlView({
                       className={`flex w-full items-center gap-3 px-4 py-4 text-left transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-teal-700 disabled:opacity-60 active:bg-teal-50 sm:gap-4 sm:px-5 ${
                         verified
                           ? 'bg-slate-50 hover:bg-slate-100'
-                          : 'bg-white hover:bg-teal-50/60'
+                          : 'bg-white hover:bg-orange-50/60'
                       }`}
                       aria-label={
                         verified
@@ -503,14 +501,25 @@ export default function ExpiryControlView({
                         className={`flex size-11 shrink-0 items-center justify-center rounded-full border-2 transition ${
                           verified
                             ? 'border-slate-300 bg-slate-200 text-slate-500'
-                            : 'border-orange-600 bg-orange-50 text-teal-700'
+                            : 'border-orange-600 bg-orange-50 text-orange-700'
                         }`}
                         aria-hidden
                       >
                         {verified ? (
                           <RotateCcw className="size-4" />
                         ) : (
-                          <ExclamationMark className="size-5" strokeWidth={2.5} />
+                          <svg
+                            className="size-7"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth={3.5}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M12 5v9" />
+                            <circle cx="12" cy="18.5" r="1.75" fill="currentColor" stroke="none" />
+                          </svg>
                         )}
                       </span>
 
