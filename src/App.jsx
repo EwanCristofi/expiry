@@ -20,7 +20,9 @@ import TrialBanner, {
 } from './components/TrialBanner.jsx'
 import ZoneSelector from './components/ZoneSelector.jsx'
 import { useAuth } from './contexts/AuthContext.jsx'
-import Admin from './pages/Admin.jsx'
+import AdminLayout from './pages/admin/AdminLayout.jsx'
+import AdminDashboardPage from './pages/admin/AdminDashboardPage.jsx'
+import LaboratoiresPage from './pages/admin/LaboratoiresPage.jsx'
 import Register from './pages/Register.jsx'
 import ResetPassword from './pages/ResetPassword.jsx'
 import SettingsLayout from './pages/settings/SettingsLayout.jsx'
@@ -757,10 +759,13 @@ export default function App() {
         path="/admin"
         element={
           <RequirePlatformAdmin>
-            <Admin />
+            <AdminLayout />
           </RequirePlatformAdmin>
         }
-      />
+      >
+        <Route index element={<AdminDashboardPage />} />
+        <Route path="laboratoires" element={<LaboratoiresPage />} />
+      </Route>
       <Route
         path="/settings"
         element={

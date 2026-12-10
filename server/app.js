@@ -66,6 +66,14 @@ import {
   getAdminDashboard,
   updatePharmacyStatus as updatePharmacyStatusImported,
 } from './admin.js'
+import {
+  createAdminLaboratoire,
+  createAdminLaboratoireAlias,
+  getAdminLaboratoire,
+  isAdminLaboratoireConflictError,
+  listAdminLaboratoires,
+  laboratoireConflictBody,
+} from './adminLaboratoires.js'
 import { isPlatformAdmin } from './platformAdmin.js'
 import {
   parseOptionalExpiryStatusQuery,
@@ -578,6 +586,78 @@ app.patch(
       return c.json({ pharmacy })
     } catch (err) {
       return respondError(c, err, 'api/admin/pharmacies/status')
+    }
+  },
+)
+
+app.get(
+  '/api/admin/laboratoires',
+  requireAuth,
+  requirePlatformAdmin,
+  async (c) => {
+    try {
+      const result = await listAdminLaboratoires(
+        c.req.query('q'),
+        c.req.query('limit'),
+        c.req.query('offset'),
+      )
+      return c.json(result)
+    } catch (err) {
+      return respondError(c, err, 'api/admin/laboratoires')
+    }
+  },
+)
+
+app.post(
+  '/api/admin/laboratoires',
+  requireAuth,
+  requirePlatformAdmin,
+  async (c) => {
+    try {
+      const body = await c.req.json()
+      const laboratoire = await createAdminLaboratoire(body?.nom_canonique)
+      return c.json({ laboratoire }, 201)
+    } catch (err) {
+      if (isAdminLaboratoireConflictError(err)) {
+        return c.json(laboratoireConflictBody(err), 409)
+      }
+      return respondError(c, err, 'api/admin/laboratoires POST')
+    }
+  },
+)
+
+app.get(
+  '/api/admin/laboratoires/:id',
+  requireAuth,
+  requirePlatformAdmin,
+  async (c) => {
+    try {
+      const result = await getAdminLaboratoire(c.req.param('id'))
+      return c.json(result)
+    } catch (err) {
+      return respondError(c, err, 'api/admin/laboratoires/:id')
+    }
+  },
+)
+
+app.post(
+  '/api/admin/laboratoires/:id/aliases',
+  requireAuth,
+  requirePlatformAdmin,
+  async (c) => {
+    try {
+      const body = await c.req.json()
+      const alias = await createAdminLaboratoireAlias(
+        c.req.param('id'),
+        body?.alias,
+        body?.source,
+      )
+      return c.json({ alias }, 201)
+    } catch (err) {
+      if (isAdminLaboratoireConflictError(err)) {
+        return c.json(laboratoireConflictBody(err), 409)
+      }
+      return respondError(c, err, 'api/admin/laboratoires/:id/aliases')
     }
   },
 )
