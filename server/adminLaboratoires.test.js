@@ -17,9 +17,11 @@ import {
   LABORATOIRES_MAX_OFFSET,
   LABORATOIRES_OFFSET_TOO_LARGE_MESSAGE,
   listAdminLaboratoires,
+  mapLaboratoireSqlError,
   normalizeLaboratoireKey,
   normalizeLaboratoiresPagination,
   setAdminLaboratoiresSqlFactoryForTests,
+  unwrapJsonbResult,
 } from './adminLaboratoires.js'
 import {
   setAuthUserFinderForTests,
@@ -56,11 +58,14 @@ function restoreEnv() {
 }
 
 /**
+ * Mock Neon tagged-template pour les 4 fonctions M028 (jsonb AS result).
  * @param {{
  *   labs?: Map<string, object>,
  *   aliases?: Map<string, object>,
  *   failInsert?: { constraint: string, code?: string },
+ *   failFk?: { constraint: string, code?: string },
  *   unexpectedError?: Error,
+ *   jsonbMode?: 'object' | 'string',
  * }} [opts]
  */
 function createMockSql(opts = {}) {
@@ -69,23 +74,81 @@ function createMockSql(opts = {}) {
   /** @type {string[]} */
   const calls = []
 
+  function labPayload(row) {
+    return {
+      id: row.id,
+      nom_canonique: row.nom_canonique,
+      nom_normalise: row.nom_normalise,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }
+  }
+
+  function aliasPayload(row) {
+    return {
+      id: row.id,
+      laboratoire_id: row.laboratoire_id,
+      alias: row.alias,
+      alias_normalise: row.alias_normalise,
+      source: row.source,
+      created_at: row.created_at,
+    }
+  }
+
+  function listRows() {
+    const byId = new Map()
+    for (const r of labs.values()) {
+      if (r?.id && typeof r.nom_canonique === 'string' && !byId.has(r.id)) {
+        byId.set(r.id, r)
+      }
+    }
+    return [...byId.values()]
+  }
+
+  function filterByQ(rows, q) {
+    if (q == null || String(q).trim() === '') return rows
+    const key = String(q).trim().toLowerCase()
+    const escaped = escapeLaboratoireLikePattern(key)
+    const literal = escaped.replace(/!(.|$)/g, (_, ch) => ch || '')
+    return rows.filter(
+      (r) =>
+        String(r.nom_normalise).includes(literal) ||
+        String(r.nom_canonique).toLowerCase().includes(literal),
+    )
+  }
+
   function sql(strings, ...values) {
     const text = strings.join('?').replace(/\s+/g, ' ').trim()
     calls.push(text)
 
-    if (opts.unexpectedError && /INSERT INTO public\.laboratoires_ref/.test(text)) {
-      return Promise.reject(opts.unexpectedError)
-    }
-
-    if (/INSERT INTO public\.laboratoires_ref/.test(text)) {
-      if (opts.failInsert) {
-        const err = new Error('duplicate key value violates unique constraint')
-        err.code = opts.failInsert.code ?? '23505'
-        err.constraint = opts.failInsert.constraint
-        return Promise.reject(err)
+    if (/admin_laboratoire_create\(/.test(text)) {
+      if (opts.unexpectedError) {
+        return Promise.reject(opts.unexpectedError)
       }
       const nom_canonique = String(values[0])
-      const nom_normalise = String(values[1])
+      const nom_normalise = nom_canonique.trim().toLowerCase()
+      if (opts.failInsert) {
+        const known = new Set([
+          'laboratoires_ref_nom_normalise_key',
+          'laboratoires_ref_nom_canonique_key',
+        ])
+        if (!known.has(opts.failInsert.constraint)) {
+          const err = new Error('duplicate key value violates unique constraint')
+          err.code = opts.failInsert.code ?? '23505'
+          err.constraint = opts.failInsert.constraint
+          return Promise.reject(err)
+        }
+        const existing = labs.get(`norm:${nom_normalise}`) ?? null
+        return Promise.resolve([
+          {
+            result: {
+              ok: false,
+              code: 'LABORATOIRE_NOM_CONFLICT',
+              existing: existing ? labPayload(existing) : null,
+            },
+          },
+        ])
+      }
       const row = {
         id: LAB_A,
         nom_canonique,
@@ -95,119 +158,132 @@ function createMockSql(opts = {}) {
       }
       labs.set(row.id, row)
       labs.set(`norm:${nom_normalise}`, row)
-      return Promise.resolve([row])
+      return Promise.resolve([
+        { result: { ok: true, laboratoire: labPayload(row) } },
+      ])
     }
 
-    if (/INSERT INTO public\.laboratoires_aliases/.test(text)) {
-      if (opts.failInsert) {
-        const err = new Error('duplicate key value violates unique constraint')
-        err.code = opts.failInsert.code ?? '23505'
-        err.constraint = opts.failInsert.constraint
-        return Promise.reject(err)
-      }
+    if (/admin_laboratoire_alias_create\(/.test(text)) {
       const laboratoire_id = String(values[0])
       const alias = String(values[1])
-      const alias_normalise = String(values[2])
-      const source = String(values[3])
+      const alias_normalise = alias.trim().toLowerCase()
+      if (!labs.get(laboratoire_id)) {
+        const err = new Error('expiry:not_found')
+        err.code = 'P0404'
+        return Promise.reject(err)
+      }
+      if (opts.failFk) {
+        const err = new Error(
+          `insert or update on table "laboratoires_aliases" violates foreign key constraint "${opts.failFk.constraint}"`,
+        )
+        err.code = opts.failFk.code ?? '23503'
+        err.constraint = opts.failFk.constraint
+        // Simule le DEFINER : seule la FK laboratoire_id → P0404
+        if (
+          opts.failFk.constraint === 'laboratoires_aliases_laboratoire_id_fkey'
+        ) {
+          const mapped = new Error('expiry:not_found')
+          mapped.code = 'P0404'
+          return Promise.reject(mapped)
+        }
+        return Promise.reject(err)
+      }
+      if (opts.failInsert) {
+        const known = new Set([
+          'laboratoires_aliases_alias_normalise_key',
+          'laboratoires_aliases_alias_key',
+        ])
+        if (!known.has(opts.failInsert.constraint)) {
+          const err = new Error('duplicate key value violates unique constraint')
+          err.code = opts.failInsert.code ?? '23505'
+          err.constraint = opts.failInsert.constraint
+          return Promise.reject(err)
+        }
+        const existingAlias = aliases.get(`norm:${alias_normalise}`) ?? null
+        const existingLab = existingAlias
+          ? labs.get(existingAlias.laboratoire_id) ?? null
+          : null
+        return Promise.resolve([
+          {
+            result: {
+              ok: false,
+              code: 'LABORATOIRE_ALIAS_CONFLICT',
+              existing: existingLab ? labPayload(existingLab) : null,
+              existing_alias: existingAlias
+                ? aliasPayload(existingAlias)
+                : null,
+            },
+          },
+        ])
+      }
       const row = {
         id: ALIAS_A,
         laboratoire_id,
         alias,
         alias_normalise,
-        source,
+        source: 'manuel',
         created_at: '2024-01-02T00:00:00.000Z',
       }
       aliases.set(row.id, row)
       aliases.set(`norm:${alias_normalise}`, row)
-      return Promise.resolve([row])
+      const payload = { ok: true, alias: aliasPayload(row) }
+      if (opts.jsonbMode === 'string') {
+        return Promise.resolve([{ result: JSON.stringify(payload) }])
+      }
+      return Promise.resolve([{ result: payload }])
     }
 
-    if (
-      /FROM public\.laboratoires_ref/.test(text) &&
-      /WHERE id =/.test(text) &&
-      /SELECT id, nom_canonique/.test(text)
-    ) {
+    if (/admin_laboratoire_get\(/.test(text)) {
       const id = String(values[0])
       const row = labs.get(id)
-      return Promise.resolve(row ? [row] : [])
-    }
-
-    if (
-      /FROM public\.laboratoires_ref/.test(text) &&
-      /WHERE id =/.test(text) &&
-      /SELECT id\b/.test(text)
-    ) {
-      const id = String(values[0])
-      const row = labs.get(id)
-      return Promise.resolve(row ? [{ id: row.id }] : [])
-    }
-
-    if (/FROM public\.laboratoires_ref/.test(text) && /WHERE nom_normalise =/.test(text)) {
-      const norm = String(values[0])
-      const row = labs.get(`norm:${norm}`)
-      return Promise.resolve(row ? [row] : [])
-    }
-
-    if (/FROM public\.laboratoires_aliases/.test(text) && /WHERE alias_normalise =/.test(text)) {
-      const norm = String(values[0])
-      const row = aliases.get(`norm:${norm}`)
-      return Promise.resolve(row ? [row] : [])
-    }
-
-    if (
-      /FROM public\.laboratoires_aliases/.test(text) &&
-      /WHERE laboratoire_id =/.test(text)
-    ) {
-      const id = String(values[0])
-      const rows = [...aliases.values()].filter(
+      if (!row) {
+        const err = new Error('expiry:not_found')
+        err.code = 'P0404'
+        return Promise.reject(err)
+      }
+      const aliasRows = [...aliases.values()].filter(
         (a) => a.laboratoire_id === id && !String(a.id).startsWith('norm:'),
       )
-      rows.sort((a, b) =>
+      aliasRows.sort((a, b) =>
         String(a.alias_normalise).localeCompare(String(b.alias_normalise)),
       )
-      return Promise.resolve(rows)
+      return Promise.resolve([
+        {
+          result: {
+            laboratoire: labPayload(row),
+            aliases: aliasRows.map(aliasPayload),
+          },
+        },
+      ])
     }
 
-    if (/FROM public\.laboratoires_ref/.test(text) && /ORDER BY nom_normalise/.test(text)) {
-      const byId = new Map()
-      for (const r of labs.values()) {
-        if (r?.id && typeof r.nom_canonique === 'string' && !byId.has(r.id)) {
-          byId.set(r.id, r)
-        }
-      }
-      let rows = [...byId.values()]
-
-      const hasLike = /LIKE/.test(text)
-      if (hasLike) {
-        assert.match(text, /ESCAPE '!'/)
-        const raw = String(values[0] ?? '')
-        assert.ok(raw.startsWith('%') && raw.endsWith('%'))
-        const escapedInner = raw.slice(1, -1)
-        // ESCAPE '!' : !! → !, !% → %, !_ → _
-        const literal = escapedInner.replace(/!(.|$)/g, (_, ch) => ch || '')
-        rows = rows.filter(
-          (r) =>
-            String(r.nom_normalise).includes(literal) ||
-            String(r.nom_canonique).toLowerCase().includes(literal),
-        )
-      }
-
+    if (/admin_laboratoires_list\(/.test(text)) {
+      const q = values[0]
+      const limit = Number(values[1] ?? LABORATOIRES_DEFAULT_LIMIT)
+      const offset = Number(values[2] ?? 0)
+      let rows = filterByQ(listRows(), q)
       rows.sort((a, b) => {
         const c = String(a.nom_normalise).localeCompare(String(b.nom_normalise))
         return c !== 0 ? c : String(a.id).localeCompare(String(b.id))
       })
-
-      // LIKE pattern is bound twice (nom_normalise + lower(nom_canonique)).
-      const limitIdx = hasLike ? 2 : 0
-      const offsetIdx = hasLike ? 3 : 1
-      const limit = Number(values[limitIdx] ?? LABORATOIRES_DEFAULT_LIMIT)
-      const offset = Number(values[offsetIdx] ?? 0)
       const total = rows.length
-      const page = rows.slice(offset, offset + limit).map((r) => ({
-        ...r,
-        total_count: total,
-      }))
-      return Promise.resolve(page)
+      const page = rows.slice(offset, offset + limit).map(labPayload)
+      return Promise.resolve([
+        {
+          result: {
+            total,
+            limit,
+            offset,
+            items: page,
+          },
+        },
+      ])
+    }
+
+    if (/FROM public\.laboratoires_ref|INSERT INTO public\.laboratoires_/i.test(text)) {
+      throw new Error(
+        `Requête SQL directe interdite (M028) : ${text.slice(0, 160)}`,
+      )
     }
 
     throw new Error(`Mock SQL non géré : ${text.slice(0, 200)}`)
@@ -231,6 +307,116 @@ function seedLab(labs, partial = {}) {
   labs.set(`norm:${row.nom_normalise}`, row)
   return row
 }
+
+describe('Lot 1 — unwrapJsonbResult (M-04)', () => {
+  it('accepte un objet JSONB', () => {
+    const out = unwrapJsonbResult([{ result: { ok: true, total: 1 } }])
+    assert.equal(out.ok, true)
+    assert.equal(out.total, 1)
+  })
+
+  it('accepte une chaîne JSON valide', () => {
+    const out = unwrapJsonbResult([
+      { result: JSON.stringify({ ok: true, items: [] }) },
+    ])
+    assert.equal(out.ok, true)
+    assert.deepEqual(out.items, [])
+  })
+
+  it('refuse une chaîne JSON invalide', () => {
+    assert.throws(
+      () => unwrapJsonbResult([{ result: '{not-json' }]),
+      /JSON|Unexpected|laboratoires/i,
+    )
+  })
+
+  it('refuse null', () => {
+    assert.throws(
+      () => unwrapJsonbResult([{ result: null }]),
+      /Réponse SQL laboratoires vide/,
+    )
+  })
+
+  it('refuse undefined / rows vides', () => {
+    assert.throws(
+      () => unwrapJsonbResult([{ result: undefined }]),
+      /Réponse SQL laboratoires vide/,
+    )
+    assert.throws(
+      () => unwrapJsonbResult([]),
+      /Réponse SQL laboratoires vide/,
+    )
+    assert.throws(
+      () => unwrapJsonbResult(undefined),
+      /Réponse SQL laboratoires vide/,
+    )
+  })
+
+  it('refuse forme inattendue (nombre, tableau)', () => {
+    assert.throws(
+      () => unwrapJsonbResult([{ result: 42 }]),
+      /type inattendu/,
+    )
+    assert.throws(
+      () => unwrapJsonbResult([{ result: [1, 2] }]),
+      /type inattendu/,
+    )
+    assert.throws(
+      () => unwrapJsonbResult([{ result: JSON.stringify([1, 2]) }]),
+      /JSON invalide/,
+    )
+  })
+})
+
+describe('Lot 1 — mapLaboratoireSqlError (M-05)', () => {
+  it('P0404 / expiry:not_found → 404', () => {
+    assert.throws(
+      () =>
+        mapLaboratoireSqlError(
+          Object.assign(new Error('expiry:not_found'), { code: 'P0404' }),
+        ),
+      (err) => err instanceof HttpError && err.status === 404,
+    )
+  })
+
+  it('expiry:offset_too_large → 400 métier', () => {
+    assert.throws(
+      () =>
+        mapLaboratoireSqlError(
+          Object.assign(new Error('expiry:offset_too_large'), {
+            code: '22023',
+          }),
+        ),
+      (err) =>
+        err instanceof HttpError &&
+        err.status === 400 &&
+        err.message === LABORATOIRES_OFFSET_TOO_LARGE_MESSAGE,
+    )
+  })
+
+  it('expiry:bad_param → 400', () => {
+    assert.throws(
+      () =>
+        mapLaboratoireSqlError(
+          Object.assign(new Error('expiry:bad_param'), { code: '22023' }),
+        ),
+      (err) =>
+        err instanceof HttpError &&
+        err.status === 400 &&
+        /Paramètres invalides/.test(err.message),
+    )
+  })
+
+  it('22023 inattendu n’est PAS masqué en 400', () => {
+    const raw = Object.assign(new Error('invalid input value for enum'), {
+      code: '22023',
+    })
+    assert.throws(
+      () => mapLaboratoireSqlError(raw),
+      (err) => err === raw,
+    )
+  })
+})
 
 describe('Lot 1 — normalisation & pagination', () => {
   it('normalizeLaboratoireKey = lower(btrim)', () => {
@@ -322,7 +508,7 @@ describe('Lot 1 — service laboratoires', () => {
     )
   })
 
-  it('23505 hors contrainte labo → 500 interne (pas 409)', async () => {
+  it('unique hors contrainte labo (re-raise SQL) → 500 interne (pas 409)', async () => {
     setAdminLaboratoiresSqlFactoryForTests(() =>
       createMockSql({
         failInsert: { constraint: 'some_other_unique_key' },
@@ -331,6 +517,17 @@ describe('Lot 1 — service laboratoires', () => {
     await assert.rejects(
       () => createAdminLaboratoire('Autre'),
       (err) => err instanceof HttpError && err.status === 500 && err.expose === false,
+    )
+  })
+
+  it('get introuvable → 404', async () => {
+    setAdminLaboratoiresSqlFactoryForTests(() => createMockSql())
+    await assert.rejects(
+      () => getAdminLaboratoire(LAB_B),
+      (err) =>
+        err instanceof HttpError &&
+        err.status === 404 &&
+        /introuvable/i.test(err.message),
     )
   })
 
@@ -433,6 +630,73 @@ describe('Lot 1 — service laboratoires', () => {
     )
   })
 
+  it('FK laboratoire_id (23503 mappé DEFINER→P0404) → 404', async () => {
+    const labs = new Map()
+    seedLab(labs)
+    setAdminLaboratoiresSqlFactoryForTests(() =>
+      createMockSql({
+        labs,
+        failFk: {
+          constraint: 'laboratoires_aliases_laboratoire_id_fkey',
+          code: '23503',
+        },
+      }),
+    )
+    await assert.rejects(
+      () => createAdminLaboratoireAlias(LAB_A, 'Orphelin'),
+      (err) =>
+        err instanceof HttpError &&
+        err.status === 404 &&
+        /introuvable/i.test(err.message),
+    )
+  })
+
+  it('FK autre contrainte (23503 non mappé) → 500 interne', async () => {
+    const labs = new Map()
+    seedLab(labs)
+    setAdminLaboratoiresSqlFactoryForTests(() =>
+      createMockSql({
+        labs,
+        failFk: {
+          constraint: 'some_other_fkey',
+          code: '23503',
+        },
+      }),
+    )
+    await assert.rejects(
+      () => createAdminLaboratoireAlias(LAB_A, 'Autre'),
+      (err) =>
+        err instanceof HttpError && err.status === 500 && err.expose === false,
+    )
+  })
+
+  it('JSONB string (Neon) déballé correctement', async () => {
+    const labs = new Map()
+    seedLab(labs)
+    setAdminLaboratoiresSqlFactoryForTests(() =>
+      createMockSql({ labs, jsonbMode: 'string' }),
+    )
+    const alias = await createAdminLaboratoireAlias(LAB_A, 'Via String')
+    assert.equal(alias.alias, 'Via String')
+    assert.equal(alias.source, 'manuel')
+  })
+
+  it('22023 inattendu via service → 500 (pas 400)', async () => {
+    setAdminLaboratoiresSqlFactoryForTests(() =>
+      createMockSql({
+        unexpectedError: Object.assign(
+          new Error('invalid input value for enum'),
+          { code: '22023' },
+        ),
+      }),
+    )
+    await assert.rejects(
+      () => createAdminLaboratoire('X'),
+      (err) =>
+        err instanceof HttpError && err.status === 500 && err.expose === false,
+    )
+  })
+
   it('liste + recherche ordinaire et littéraux % / _', async () => {
     const labs = new Map()
     seedLab(labs, {
@@ -470,7 +734,8 @@ describe('Lot 1 — service laboratoires', () => {
     assert.equal(pct.total, 1)
     assert.equal(pct.items[0].nom_canonique, 'Lab 100%')
     assert.ok(
-      sql.calls.some((c) => /LIKE \? ESCAPE '!'/.test(c) || /ESCAPE '!'/.test(c)),
+      sql.calls.some((c) => /admin_laboratoires_list\(/.test(c)),
+      'liste via admin_laboratoires_list',
     )
 
     const under = await listAdminLaboratoires('a_b', 10, 0)
@@ -485,14 +750,19 @@ describe('Lot 1 — service laboratoires', () => {
 })
 
 describe('Lot 1 — contrats source (sécurité)', () => {
-  it('service : createSql, pas withPharmacy / SET LOCAL ROLE / expiry_app', () => {
+  it('service : createSql + DEFINER, pas withPharmacy / SQL table direct / expiry_app', () => {
     assert.match(serviceSrc, /createSql/)
     assert.doesNotMatch(serviceSrc, /withPharmacy/)
     assert.doesNotMatch(serviceSrc, /SET LOCAL ROLE/)
     assert.doesNotMatch(serviceSrc, /GRANT[\s\S]*expiry_app/)
     assert.doesNotMatch(serviceSrc, /laboratoires_medicaments/)
     assert.doesNotMatch(serviceSrc, /laboratoires_parapharma/)
-    assert.match(serviceSrc, /ESCAPE '!'/)
+    assert.doesNotMatch(serviceSrc, /FROM public\.laboratoires_ref/)
+    assert.doesNotMatch(serviceSrc, /INSERT INTO public\.laboratoires_/)
+    assert.match(serviceSrc, /admin_laboratoires_list\(/)
+    assert.match(serviceSrc, /admin_laboratoire_get\(/)
+    assert.match(serviceSrc, /admin_laboratoire_create\(/)
+    assert.match(serviceSrc, /admin_laboratoire_alias_create\(/)
     assert.match(serviceSrc, /escapeLaboratoireLikePattern/)
   })
 

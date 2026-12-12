@@ -29,18 +29,6 @@ export const LABORATOIRES_MAX_OFFSET = 10_000
 export const LABORATOIRES_OFFSET_TOO_LARGE_MESSAGE =
   `La pagination est limitée à un décalage de ${LABORATOIRES_MAX_OFFSET} résultats. Affinez la recherche.`
 
-/** Contraintes UNIQUE M026 — collisions nom. */
-const NOM_UNIQUE_CONSTRAINTS = new Set([
-  'laboratoires_ref_nom_normalise_key',
-  'laboratoires_ref_nom_canonique_key',
-])
-
-/** Contraintes UNIQUE M026 — collisions alias. */
-const ALIAS_UNIQUE_CONSTRAINTS = new Set([
-  'laboratoires_aliases_alias_normalise_key',
-  'laboratoires_aliases_alias_key',
-])
-
 /** @type {null | (() => ReturnType<typeof createSql>)} */
 let adminLaboratoiresSqlFactoryForTests = null
 
@@ -130,33 +118,59 @@ export function parseLaboratoiresSearchQuery(raw) {
 }
 
 /**
- * @param {unknown} err
- * @returns {string | null}
+ * Déballe le JSONB renvoyé par Neon (`rows[0].result` objet ou string JSON).
+ * Exporté pour tests unitaires (M-04).
+ * @param {unknown} rows
+ * @returns {Record<string, unknown>}
  */
-function uniqueConstraintName(err) {
-  if (!err || typeof err !== 'object') return null
-  const e = /** @type {{ code?: unknown, constraint?: unknown, message?: unknown, detail?: unknown, cause?: unknown }} */ (
-    err
+export function unwrapJsonbResult(rows) {
+  const raw = Array.isArray(rows) ? rows[0]?.result : undefined
+  if (raw == null) {
+    throw new Error('Réponse SQL laboratoires vide')
+  }
+  if (typeof raw === 'string') {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Réponse SQL laboratoires JSON invalide')
+    }
+    return /** @type {Record<string, unknown>} */ (parsed)
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return /** @type {Record<string, unknown>} */ (raw)
+  }
+  throw new Error('Réponse SQL laboratoires de type inattendu')
+}
+
+/**
+ * Mappe uniquement les SQLSTATE / messages métier contrôlés (`expiry:*`).
+ * Un `22023` inattendu n’est PAS converti en 400 (M-05).
+ * Exporté pour tests unitaires.
+ * @param {unknown} err
+ * @returns {never}
+ */
+export function mapLaboratoireSqlError(err) {
+  const code = String(
+    /** @type {{ code?: unknown, cause?: { code?: unknown } }} */ (err)?.code ??
+      /** @type {{ cause?: { code?: unknown } }} */ (err)?.cause?.code ??
+      '',
   )
-  const code = String(e.code ?? e.cause?.code ?? '')
-  if (code !== '23505') return null
-
-  const direct = String(e.constraint || '').trim()
-  if (direct) return direct
-
-  const causeConstraint =
-    e.cause && typeof e.cause === 'object'
-      ? String(
-          /** @type {{ constraint?: unknown }} */ (e.cause).constraint || '',
-        ).trim()
-      : ''
-  if (causeConstraint) return causeConstraint
-
-  const blob = `${e.message ?? ''} ${e.detail ?? ''}`
-  const match = blob.match(
-    /constraint\s+"?(laboratoires_(?:ref|aliases)_[a-z0-9_]+)"?/i,
+  const message = String(
+    /** @type {{ message?: unknown, cause?: { message?: unknown } }} */ (err)
+      ?.message ??
+      /** @type {{ cause?: { message?: unknown } }} */ (err)?.cause?.message ??
+      '',
   )
-  return match ? match[1] : null
+
+  if (code === 'P0404' || /expiry:not_found/i.test(message)) {
+    throw publicHttpError('Laboratoire introuvable', 404)
+  }
+  if (/expiry:offset_too_large/i.test(message)) {
+    throw publicHttpError(LABORATOIRES_OFFSET_TOO_LARGE_MESSAGE, 400)
+  }
+  if (/expiry:bad_param/i.test(message)) {
+    throw publicHttpError('Paramètres invalides', 400)
+  }
+  throw err
 }
 
 /**
@@ -252,53 +266,30 @@ export async function listAdminLaboratoires(q, limit, offset) {
   const sql = getSql()
 
   try {
-    const searchKey = search ? normalizeLaboratoireKey(search) : null
-    const likePattern = searchKey
-      ? `%${escapeLaboratoireLikePattern(searchKey)}%`
-      : null
-
-    const rows = likePattern
-      ? await sql`
-          SELECT
-            id,
-            nom_canonique,
-            nom_normalise,
-            created_at,
-            updated_at,
-            COUNT(*) OVER()::int AS total_count
-          FROM public.laboratoires_ref
-          WHERE
-            nom_normalise LIKE ${likePattern} ESCAPE '!'
-            OR lower(nom_canonique) LIKE ${likePattern} ESCAPE '!'
-          ORDER BY nom_normalise ASC, id ASC
-          LIMIT ${safeLimit}
-          OFFSET ${safeOffset}
-        `
-      : await sql`
-          SELECT
-            id,
-            nom_canonique,
-            nom_normalise,
-            created_at,
-            updated_at,
-            COUNT(*) OVER()::int AS total_count
-          FROM public.laboratoires_ref
-          ORDER BY nom_normalise ASC, id ASC
-          LIMIT ${safeLimit}
-          OFFSET ${safeOffset}
-        `
-
-    const total = rows.length > 0 ? Number(rows[0].total_count ?? 0) : 0
+    const rows = await sql`
+      SELECT public.admin_laboratoires_list(
+        ${search},
+        ${safeLimit}::integer,
+        ${safeOffset}::integer
+      ) AS result
+    `
+    const payload = unwrapJsonbResult(rows)
+    const itemsRaw = Array.isArray(payload.items) ? payload.items : []
     return {
-      total,
-      limit: safeLimit,
-      offset: safeOffset,
-      items: rows.map((row) =>
+      total: Number(payload.total ?? 0),
+      limit: Number(payload.limit ?? safeLimit),
+      offset: Number(payload.offset ?? safeOffset),
+      items: itemsRaw.map((row) =>
         mapLaboratoire(/** @type {Record<string, unknown>} */ (row)),
       ),
     }
   } catch (err) {
     if (err instanceof HttpError) throw err
+    try {
+      mapLaboratoireSqlError(err)
+    } catch (mapped) {
+      if (mapped instanceof HttpError) throw mapped
+    }
     logServerError('adminLaboratoires/list', err)
     throw internalHttpError(err)
   }
@@ -313,55 +304,54 @@ export async function createAdminLaboratoire(nomCanoniqueRaw) {
     emptyMessage: 'Le nom canonique est obligatoire',
     tooLongMessage: 'Le nom canonique ne peut pas dépasser 100 caractères',
   })
-  const nom_normalise = normalizeLaboratoireKey(nom_canonique)
   const sql = getSql()
 
   try {
     const rows = await sql`
-      INSERT INTO public.laboratoires_ref (nom_canonique, nom_normalise)
-      VALUES (${nom_canonique}, ${nom_normalise})
-      RETURNING id, nom_canonique, nom_normalise, created_at, updated_at
+      SELECT public.admin_laboratoire_create(${nom_canonique}) AS result
     `
-    return mapLaboratoire(/** @type {Record<string, unknown>} */ (rows[0]))
+    const payload = unwrapJsonbResult(rows)
+    if (payload.ok === false) {
+      if (payload.code === 'LABORATOIRE_NOM_CONFLICT') {
+        const existing =
+          payload.existing &&
+          typeof payload.existing === 'object' &&
+          !Array.isArray(payload.existing)
+            ? mapLaboratoire(
+                /** @type {Record<string, unknown>} */ (payload.existing),
+              )
+            : null
+        throw conflictError(
+          'Un laboratoire avec ce nom existe déjà',
+          'LABORATOIRE_NOM_CONFLICT',
+          existing,
+        )
+      }
+      logServerError('adminLaboratoires/create unexpected conflict payload', {
+        code: payload.code,
+      })
+      throw internalHttpError()
+    }
+
+    const lab =
+      payload.laboratoire &&
+      typeof payload.laboratoire === 'object' &&
+      !Array.isArray(payload.laboratoire)
+        ? /** @type {Record<string, unknown>} */ (payload.laboratoire)
+        : null
+    if (!lab) {
+      throw new Error('Réponse create laboratoire incomplète')
+    }
+    return mapLaboratoire(lab)
   } catch (err) {
     if (err instanceof HttpError) throw err
-    const constraint = uniqueConstraintName(err)
-    if (constraint && NOM_UNIQUE_CONSTRAINTS.has(constraint)) {
-      const existing = await findLaboratoireByNomNormalise(nom_normalise)
-      throw conflictError(
-        'Un laboratoire avec ce nom existe déjà',
-        'LABORATOIRE_NOM_CONFLICT',
-        existing,
-      )
-    }
-    if (/** @type {{ code?: unknown }} */ (err)?.code === '23505') {
-      // 23505 hors contraintes labo connues → ne pas masquer en 409 métier.
-      logServerError('adminLaboratoires/create unexpected unique', err)
-      throw internalHttpError(err)
+    try {
+      mapLaboratoireSqlError(err)
+    } catch (mapped) {
+      if (mapped instanceof HttpError) throw mapped
     }
     logServerError('adminLaboratoires/create', err)
     throw internalHttpError(err)
-  }
-}
-
-/**
- * @param {string} nomNormalise
- * @returns {Promise<ReturnType<typeof mapLaboratoire> | null>}
- */
-async function findLaboratoireByNomNormalise(nomNormalise) {
-  const sql = getSql()
-  try {
-    const rows = await sql`
-      SELECT id, nom_canonique, nom_normalise, created_at, updated_at
-      FROM public.laboratoires_ref
-      WHERE nom_normalise = ${nomNormalise}
-      LIMIT 1
-    `
-    if (!rows[0]) return null
-    return mapLaboratoire(/** @type {Record<string, unknown>} */ (rows[0]))
-  } catch (err) {
-    logServerError('adminLaboratoires/findByNomNormalise', err)
-    return null
   }
 }
 
@@ -373,33 +363,33 @@ export async function getAdminLaboratoire(idRaw) {
   const sql = getSql()
 
   try {
-    const labRows = await sql`
-      SELECT id, nom_canonique, nom_normalise, created_at, updated_at
-      FROM public.laboratoires_ref
-      WHERE id = ${id}::uuid
-      LIMIT 1
+    const rows = await sql`
+      SELECT public.admin_laboratoire_get(${id}::uuid) AS result
     `
-    if (!labRows[0]) {
+    const payload = unwrapJsonbResult(rows)
+    const lab =
+      payload.laboratoire &&
+      typeof payload.laboratoire === 'object' &&
+      !Array.isArray(payload.laboratoire)
+        ? /** @type {Record<string, unknown>} */ (payload.laboratoire)
+        : null
+    if (!lab) {
       throw publicHttpError('Laboratoire introuvable', 404)
     }
-
-    const aliasRows = await sql`
-      SELECT id, laboratoire_id, alias, alias_normalise, source, created_at
-      FROM public.laboratoires_aliases
-      WHERE laboratoire_id = ${id}::uuid
-      ORDER BY alias_normalise ASC, id ASC
-    `
-
+    const aliasesRaw = Array.isArray(payload.aliases) ? payload.aliases : []
     return {
-      laboratoire: mapLaboratoire(
-        /** @type {Record<string, unknown>} */ (labRows[0]),
-      ),
-      aliases: aliasRows.map((row) =>
+      laboratoire: mapLaboratoire(lab),
+      aliases: aliasesRaw.map((row) =>
         mapAlias(/** @type {Record<string, unknown>} */ (row)),
       ),
     }
   } catch (err) {
     if (err instanceof HttpError) throw err
+    try {
+      mapLaboratoireSqlError(err)
+    } catch (mapped) {
+      if (mapped instanceof HttpError) throw mapped
+    }
     logServerError('adminLaboratoires/get', err)
     throw internalHttpError(err)
   }
@@ -437,96 +427,65 @@ export async function createAdminLaboratoireAlias(idRaw, aliasRaw, sourceRaw) {
     emptyMessage: 'L’alias est obligatoire',
     tooLongMessage: 'L’alias ne peut pas dépasser 100 caractères',
   })
-  const alias_normalise = normalizeLaboratoireKey(alias)
   const sql = getSql()
 
   try {
-    const labRows = await sql`
-      SELECT id
-      FROM public.laboratoires_ref
-      WHERE id = ${laboratoireId}::uuid
-      LIMIT 1
+    const rows = await sql`
+      SELECT public.admin_laboratoire_alias_create(
+        ${laboratoireId}::uuid,
+        ${alias}
+      ) AS result
     `
-    if (!labRows[0]) {
-      throw publicHttpError('Laboratoire introuvable', 404)
+    const payload = unwrapJsonbResult(rows)
+    if (payload.ok === false) {
+      if (payload.code === 'LABORATOIRE_ALIAS_CONFLICT') {
+        const existing =
+          payload.existing &&
+          typeof payload.existing === 'object' &&
+          !Array.isArray(payload.existing)
+            ? mapLaboratoire(
+                /** @type {Record<string, unknown>} */ (payload.existing),
+              )
+            : null
+        const existingAlias =
+          payload.existing_alias &&
+          typeof payload.existing_alias === 'object' &&
+          !Array.isArray(payload.existing_alias)
+            ? mapAlias(
+                /** @type {Record<string, unknown>} */ (payload.existing_alias),
+              )
+            : null
+        throw conflictError(
+          'Cet alias est déjà associé à un laboratoire',
+          'LABORATOIRE_ALIAS_CONFLICT',
+          existing,
+          existingAlias,
+        )
+      }
+      logServerError('adminLaboratoires/createAlias unexpected conflict payload', {
+        code: payload.code,
+      })
+      throw internalHttpError()
     }
 
-    const rows = await sql`
-      INSERT INTO public.laboratoires_aliases (
-        laboratoire_id,
-        alias,
-        alias_normalise,
-        source
-      )
-      VALUES (
-        ${laboratoireId}::uuid,
-        ${alias},
-        ${alias_normalise},
-        ${LABORATOIRE_ALIAS_SOURCE_MANUEL}
-      )
-      RETURNING id, laboratoire_id, alias, alias_normalise, source, created_at
-    `
-    return mapAlias(/** @type {Record<string, unknown>} */ (rows[0]))
+    const aliasRow =
+      payload.alias &&
+      typeof payload.alias === 'object' &&
+      !Array.isArray(payload.alias)
+        ? /** @type {Record<string, unknown>} */ (payload.alias)
+        : null
+    if (!aliasRow) {
+      throw new Error('Réponse create alias incomplète')
+    }
+    return mapAlias(aliasRow)
   } catch (err) {
     if (err instanceof HttpError) throw err
-    const constraint = uniqueConstraintName(err)
-    if (constraint && ALIAS_UNIQUE_CONSTRAINTS.has(constraint)) {
-      const existingAlias = await findAliasByNormalise(alias_normalise)
-      const existingLab = existingAlias
-        ? await findLaboratoireById(existingAlias.laboratoire_id)
-        : null
-      throw conflictError(
-        'Cet alias est déjà associé à un laboratoire',
-        'LABORATOIRE_ALIAS_CONFLICT',
-        existingLab,
-        existingAlias,
-      )
-    }
-    if (/** @type {{ code?: unknown }} */ (err)?.code === '23505') {
-      logServerError('adminLaboratoires/createAlias unexpected unique', err)
-      throw internalHttpError(err)
+    try {
+      mapLaboratoireSqlError(err)
+    } catch (mapped) {
+      if (mapped instanceof HttpError) throw mapped
     }
     logServerError('adminLaboratoires/createAlias', err)
     throw internalHttpError(err)
-  }
-}
-
-/**
- * @param {string} aliasNormalise
- */
-async function findAliasByNormalise(aliasNormalise) {
-  const sql = getSql()
-  try {
-    const rows = await sql`
-      SELECT id, laboratoire_id, alias, alias_normalise, source, created_at
-      FROM public.laboratoires_aliases
-      WHERE alias_normalise = ${aliasNormalise}
-      LIMIT 1
-    `
-    if (!rows[0]) return null
-    return mapAlias(/** @type {Record<string, unknown>} */ (rows[0]))
-  } catch (err) {
-    logServerError('adminLaboratoires/findAliasByNormalise', err)
-    return null
-  }
-}
-
-/**
- * @param {string} id
- */
-async function findLaboratoireById(id) {
-  const sql = getSql()
-  try {
-    const rows = await sql`
-      SELECT id, nom_canonique, nom_normalise, created_at, updated_at
-      FROM public.laboratoires_ref
-      WHERE id = ${id}::uuid
-      LIMIT 1
-    `
-    if (!rows[0]) return null
-    return mapLaboratoire(/** @type {Record<string, unknown>} */ (rows[0]))
-  } catch (err) {
-    logServerError('adminLaboratoires/findById', err)
-    return null
   }
 }
