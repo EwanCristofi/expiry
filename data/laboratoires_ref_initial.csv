@@ -1,0 +1,6 @@
+nom_generique;nom_laboratoire;table_source
+ABBVIE;ABBVIE;medicaments_ref
+ABBVIE;ABBVIE DEUTSCHLAND (ALLEMAGNE);medicaments_ref
+ABBVIE;ABBVIE HUMIRA;parapharma_ref
+3M;3M;parapharma_ref
+3M;3 M SANTE;parapharma_ref

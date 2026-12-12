@@ -257,12 +257,13 @@ describe('zone scope HTTP', () => {
       Authorization: `Bearer ${token}`,
       Origin: 'http://localhost:5173',
     }
-    const res = await app.request('http://localhost/api/laboratoires', {
+    // listZones conserve le filtre zones (listLaboratoires lit laboratoires_ref).
+    const res = await app.request('http://localhost/api/zones', {
       headers,
     })
     assert.equal(res.status, 200)
     assert.equal(values[0], false)
-    assert.deepEqual(values[1], [2, 5])
+    assert.ok(values.some((v) => Array.isArray(v) && v.includes(2) && v.includes(5)))
   })
 
   it('clic réversible : is_verified true puis false acceptés dans le périmètre', async () => {
@@ -461,12 +462,12 @@ describe('zone scope HTTP', () => {
     assert.ok(!texts.some((t) => /INSERT INTO zone_user_assignments/i.test(t)))
   })
 
-  it('admin : GET /api/laboratoires sans filtre restrictif (isAdmin)', async () => {
-    /** @type {unknown[]} */
-    let values = []
+  it('admin : GET /api/laboratoires lit nom_generique (M029)', async () => {
+    /** @type {string[]} */
+    const texts = []
     setProductLogicDbForTests({
       withPharmacy: async (_pharmacyId, queries) => {
-        values = queries[0]?.values ?? []
+        for (const q of queries) texts.push(String(q?.text ?? q))
         return [[]]
       },
       sql: Object.assign(
@@ -479,6 +480,7 @@ describe('zone scope HTTP', () => {
       headers,
     })
     assert.equal(res.status, 200)
-    assert.equal(values[0], true)
+    assert.ok(texts.some((t) => /laboratoires_ref/i.test(t)))
+    assert.ok(texts.some((t) => /nom_generique/i.test(t)))
   })
 })

@@ -96,10 +96,12 @@ describe('productLogic — zoneScope staff', () => {
     assert.ok(captured[0].values.some((v) => Array.isArray(v) && v.includes(2)))
   })
 
-  it('listLaboratoires et summary filtrent zone_id', async () => {
+  it('listLaboratoires lit nom_generique ; summary filtre zone_id', async () => {
     installCapture([[]])
     await listLaboratoires('p', staff)
-    assert.match(captured[0].text, /zone_id = ANY/i)
+    assert.match(captured[0].text, /laboratoires_ref/i)
+    assert.match(captured[0].text, /nom_generique/i)
+    assert.doesNotMatch(captured[0].text, /zone_id = ANY/i)
 
     installCapture([[]])
     await listExpiryCheckZoneStats('p', {

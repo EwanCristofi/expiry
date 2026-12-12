@@ -13,72 +13,39 @@ export async function listLaboratoires(params = {}) {
 }
 
 /**
- * @param {string} nomCanonique
+ * @param {{ q?: string, limit?: number, offset?: number }} [params]
  */
-export async function createLaboratoire(nomCanonique) {
-  const data = await apiFetch('/api/admin/laboratoires', {
-    method: 'POST',
-    json: { nom_canonique: nomCanonique },
-  })
-  return data.laboratoire
+export async function listUnclassifiedLaboratoires(params = {}) {
+  const search = new URLSearchParams()
+  if (params.q) search.set('q', params.q)
+  if (params.limit != null) search.set('limit', String(params.limit))
+  if (params.offset != null) search.set('offset', String(params.offset))
+  const qs = search.toString()
+  return apiFetch(
+    `/api/admin/laboratoires/unclassified${qs ? `?${qs}` : ''}`,
+  )
+}
+
+/**
+ * @param {string} nomGenerique
+ */
+export async function getLaboratoireGenerique(nomGenerique) {
+  const search = new URLSearchParams()
+  search.set('nom', nomGenerique)
+  return apiFetch(`/api/admin/laboratoires/generique?${search}`)
 }
 
 /**
  * @param {string} id
+ * @param {string | null} nomGenerique
  */
-export async function getLaboratoire(id) {
-  return apiFetch(`/api/admin/laboratoires/${encodeURIComponent(id)}`)
-}
-
-/**
- * @param {string} laboratoireId
- * @param {string} alias
- */
-export async function createLaboratoireAlias(laboratoireId, alias) {
+export async function setLaboratoireGenerique(id, nomGenerique) {
   const data = await apiFetch(
-    `/api/admin/laboratoires/${encodeURIComponent(laboratoireId)}/aliases`,
+    `/api/admin/laboratoires/rows/${encodeURIComponent(id)}`,
     {
-      method: 'POST',
-      json: { alias },
+      method: 'PATCH',
+      json: { nom_generique: nomGenerique },
     },
   )
-  return data.alias
-}
-
-/**
- * Message utilisateur pour une collision 409.
- * @param {unknown} err
- * @returns {string}
- */
-export function formatLaboratoireConflictMessage(err) {
-  const status = /** @type {{ status?: unknown }} */ (err)?.status
-  const payload = /** @type {{ payload?: Record<string, unknown> }} */ (err)
-    ?.payload
-  const code = payload?.code
-  const existing = payload?.existing
-
-  if (status === 409 && code === 'LABORATOIRE_NOM_CONFLICT') {
-    const nom =
-      existing && typeof existing === 'object'
-        ? /** @type {{ nom_canonique?: unknown }} */ (existing).nom_canonique
-        : null
-    return nom
-      ? `Ce nom est déjà utilisé par « ${nom} ».`
-      : 'Un laboratoire avec ce nom existe déjà.'
-  }
-
-  if (status === 409 && code === 'LABORATOIRE_ALIAS_CONFLICT') {
-    const nom =
-      existing && typeof existing === 'object'
-        ? /** @type {{ nom_canonique?: unknown }} */ (existing).nom_canonique
-        : null
-    return nom
-      ? `Cet alias est déjà associé à « ${nom} ».`
-      : 'Cet alias est déjà associé à un laboratoire.'
-  }
-
-  return (
-    /** @type {{ message?: string }} */ (err)?.message ||
-    'Une erreur est survenue'
-  )
+  return data.row
 }

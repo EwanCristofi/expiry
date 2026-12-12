@@ -121,7 +121,8 @@ export async function searchScans({
 }
 
 /**
- * Laboratoires distincts du stock de la pharmacie.
+ * Noms génériques distincts (laboratoires_ref) pour l’autocomplétion.
+ * Liste légère mise en cache côté UI — pas de chargement produits.
  * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<string[]>}
  */

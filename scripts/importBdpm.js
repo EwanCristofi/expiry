@@ -4,6 +4,10 @@ import {
   decodeBdpmBuffer,
   withUtf8ClientEncoding,
 } from '../server/encoding.js'
+import {
+  buildUnclassifiedLaboratoireRows,
+  buildUpsertUnclassifiedLaboratoireSql,
+} from '../server/laboratoiresRefSync.js'
 import { CliSafeError, logCliFailure } from './cliSafeError.js'
 
 const SCRIPT = 'importBdpm'
@@ -132,6 +136,22 @@ async function importBdpm() {
     await sql.query(query, queryParams)
     insertedCount += batch.length
     console.log(`   ➔ ${insertedCount} / ${records.length} insérés...`)
+  }
+
+  // M029 : noms distincts absents → laboratoires_ref (nom_generique NULL).
+  const refPresent = await sql`
+    SELECT to_regclass('public.laboratoires_ref') IS NOT NULL AS ok
+  `
+  if (refPresent?.[0]?.ok) {
+    const labRows = buildUnclassifiedLaboratoireRows(
+      records.map((r) => r.laboratoire).filter(Boolean),
+      'medicaments_ref',
+    )
+    for (const row of labRows) {
+      const built = buildUpsertUnclassifiedLaboratoireSql(row)
+      await sql.query(built.text, built.params)
+    }
+    console.log(`✓ ${labRows.length} nom(s) laboratoire synchronisé(s) → laboratoires_ref`)
   }
 
   console.log('🎉 Importation terminée avec succès ! Accents UTF-8 préservés.')

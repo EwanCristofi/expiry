@@ -1,29 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Plus, RefreshCw, Search } from 'lucide-react'
+import { RefreshCw, Search } from 'lucide-react'
 import {
-  createLaboratoire,
-  formatLaboratoireConflictMessage,
   listLaboratoires,
+  listUnclassifiedLaboratoires,
+  setLaboratoireGenerique,
 } from '../../services/adminLaboratoiresService.js'
 import LaboratoireDetailPanel from './LaboratoireDetailPanel.jsx'
 
 const PAGE_SIZE = 50
 
-/**
- * @param {string | null | undefined} iso
- */
-function formatDate(iso) {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString('fr-FR', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  })
-}
-
 export default function LaboratoiresPage() {
+  const [tab, setTab] = useState(/** @type {'generiques' | 'unclassified'} */ ('generiques'))
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [items, setItems] = useState([])
@@ -31,10 +18,9 @@ export default function LaboratoiresPage() {
   const [offset, setOffset] = useState(0)
   const [query, setQuery] = useState('')
   const [submittedQuery, setSubmittedQuery] = useState('')
-  const [createName, setCreateName] = useState('')
-  const [createError, setCreateError] = useState('')
-  const [creating, setCreating] = useState(false)
-  const [selectedId, setSelectedId] = useState(null)
+  const [selectedGenerique, setSelectedGenerique] = useState(null)
+  const [assignDrafts, setAssignDrafts] = useState(/** @type {Record<string, string>} */ ({}))
+  const [savingId, setSavingId] = useState(null)
   const [toast, setToast] = useState(null)
   const [refreshKey, setRefreshKey] = useState(0)
 
@@ -42,7 +28,9 @@ export default function LaboratoiresPage() {
     setLoading(true)
     setError('')
     try {
-      const data = await listLaboratoires({
+      const loader =
+        tab === 'generiques' ? listLaboratoires : listUnclassifiedLaboratoires
+      const data = await loader({
         q: submittedQuery || undefined,
         limit: PAGE_SIZE,
         offset,
@@ -56,7 +44,7 @@ export default function LaboratoiresPage() {
     } finally {
       setLoading(false)
     }
-  }, [offset, submittedQuery, refreshKey])
+  }, [offset, submittedQuery, refreshKey, tab])
 
   useEffect(() => {
     load()
@@ -68,46 +56,47 @@ export default function LaboratoiresPage() {
     return () => window.clearTimeout(id)
   }, [toast])
 
-  function showToast(next) {
-    setToast(next)
-  }
-
   function handleSearch(event) {
     event.preventDefault()
     setOffset(0)
     setSubmittedQuery(query.trim())
   }
 
-  async function handleCreate(event) {
-    event.preventDefault()
-    setCreateError('')
-    const nom = createName.trim()
+  function switchTab(next) {
+    setTab(next)
+    setOffset(0)
+    setSubmittedQuery('')
+    setQuery('')
+    setSelectedGenerique(null)
+    setAssignDrafts({})
+  }
+
+  async function handleAssign(rowId) {
+    const nom = String(assignDrafts[rowId] ?? '').trim()
     if (!nom) {
-      setCreateError('Le nom canonique est obligatoire')
+      setToast({ type: 'error', message: 'Indiquez un nom générique' })
       return
     }
-
-    setCreating(true)
+    setSavingId(rowId)
     try {
-      const created = await createLaboratoire(nom)
-      setCreateName('')
-      setSelectedId(created.id)
-      setSubmittedQuery('')
-      setQuery('')
-      setOffset(0)
-      setRefreshKey((n) => n + 1)
-      showToast({
+      await setLaboratoireGenerique(rowId, nom)
+      setToast({
         type: 'success',
-        message: `Laboratoire « ${created.nom_canonique} » créé`,
+        message: `Classé sous « ${nom} »`,
       })
+      setAssignDrafts((prev) => {
+        const next = { ...prev }
+        delete next[rowId]
+        return next
+      })
+      setRefreshKey((n) => n + 1)
     } catch (err) {
-      const message = formatLaboratoireConflictMessage(err)
-      setCreateError(message)
-      if (err?.status === 409 && err?.payload?.existing?.id) {
-        setSelectedId(String(err.payload.existing.id))
-      }
+      setToast({
+        type: 'error',
+        message: err?.message || 'Classification impossible',
+      })
     } finally {
-      setCreating(false)
+      setSavingId(null)
     }
   }
 
@@ -127,7 +116,7 @@ export default function LaboratoiresPage() {
               Laboratoires
             </h2>
             <p className="text-sm text-slate-500">
-              Référentiel canonique et alias (lot 1)
+              Mapping nom générique ↔ noms catalogue
             </p>
           </div>
           <button
@@ -150,49 +139,36 @@ export default function LaboratoiresPage() {
           </div>
         ) : null}
 
-        <section className="rounded-2xl border border-slate-200/80 bg-white/95 p-4 shadow-sm">
-          <h3 className="text-sm font-semibold text-slate-900">
-            Créer un laboratoire
-          </h3>
-          <form
-            onSubmit={handleCreate}
-            className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-start"
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => switchTab('generiques')}
+            className={`rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === 'generiques'
+                ? 'bg-teal-800 text-white'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
           >
-            <label className="block min-w-0 flex-1 text-sm">
-              <span className="sr-only">Nom canonique</span>
-              <input
-                type="text"
-                value={createName}
-                onChange={(e) => {
-                  setCreateName(e.target.value)
-                  setCreateError('')
-                }}
-                maxLength={100}
-                placeholder="Nom canonique…"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none ring-teal-700/20 focus:ring-2"
-              />
-            </label>
-            <button
-              type="submit"
-              disabled={creating}
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-teal-800 px-4 py-2 text-sm font-semibold text-white transition hover:bg-teal-900 disabled:opacity-60"
-            >
-              <Plus className="size-4" aria-hidden />
-              {creating ? 'Création…' : 'Créer'}
-            </button>
-          </form>
-          {createError ? (
-            <p className="mt-2 text-sm text-red-700" role="alert">
-              {createError}
-            </p>
-          ) : null}
-        </section>
+            Noms génériques
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('unclassified')}
+            className={`rounded-lg px-3 py-2 text-sm font-medium transition ${
+              tab === 'unclassified'
+                ? 'bg-teal-800 text-white'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            Non classés
+          </button>
+        </div>
 
         <section className="rounded-2xl border border-slate-200/80 bg-white/95 shadow-sm">
           <div className="flex flex-col gap-3 border-b border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h3 className="text-base font-semibold text-slate-900">
-                Liste
+                {tab === 'generiques' ? 'Liste' : 'À classer'}
               </h3>
               <p className="text-sm text-slate-500">{pageLabel}</p>
             </div>
@@ -223,60 +199,128 @@ export default function LaboratoiresPage() {
           </div>
 
           <div className="overflow-x-auto">
-            <table className="min-w-full text-left text-sm">
-              <thead className="bg-slate-50 text-xs font-semibold tracking-wide text-slate-500 uppercase">
-                <tr>
-                  <th className="px-4 py-3">Nom canonique</th>
-                  <th className="px-4 py-3">Normalisé</th>
-                  <th className="px-4 py-3">Créé</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {loading && items.length === 0 ? (
+            {tab === 'generiques' ? (
+              <table className="min-w-full text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold tracking-wide text-slate-500 uppercase">
                   <tr>
-                    <td
-                      colSpan={3}
-                      className="px-4 py-10 text-center text-slate-500"
-                    >
-                      Chargement…
-                    </td>
+                    <th className="px-4 py-3">Nom générique</th>
+                    <th className="px-4 py-3">Noms catalogue</th>
                   </tr>
-                ) : null}
-                {!loading && items.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={3}
-                      className="px-4 py-10 text-center text-slate-500"
-                    >
-                      Aucun laboratoire
-                      {submittedQuery ? ' pour cette recherche' : ''}.
-                    </td>
-                  </tr>
-                ) : null}
-                {items.map((lab) => {
-                  const active = selectedId === lab.id
-                  return (
-                    <tr
-                      key={lab.id}
-                      className={`cursor-pointer hover:bg-slate-50/70 ${
-                        active ? 'bg-teal-50/60' : ''
-                      }`}
-                      onClick={() => setSelectedId(lab.id)}
-                    >
-                      <td className="px-4 py-3 font-medium text-slate-900">
-                        {lab.nom_canonique}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-600">
-                        {lab.nom_normalise}
-                      </td>
-                      <td className="px-4 py-3 text-slate-600">
-                        {formatDate(lab.created_at)}
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loading && items.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={2}
+                        className="px-4 py-10 text-center text-slate-500"
+                      >
+                        Chargement…
                       </td>
                     </tr>
-                  )
-                })}
-              </tbody>
-            </table>
+                  ) : null}
+                  {!loading && items.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={2}
+                        className="px-4 py-10 text-center text-slate-500"
+                      >
+                        Aucun nom générique
+                        {submittedQuery ? ' pour cette recherche' : ''}.
+                      </td>
+                    </tr>
+                  ) : null}
+                  {items.map((lab) => {
+                    const active = selectedGenerique === lab.nom_generique
+                    return (
+                      <tr
+                        key={lab.nom_generique}
+                        className={`cursor-pointer hover:bg-slate-50/70 ${
+                          active ? 'bg-teal-50/60' : ''
+                        }`}
+                        onClick={() =>
+                          setSelectedGenerique(lab.nom_generique)
+                        }
+                      >
+                        <td className="px-4 py-3 font-medium text-slate-900">
+                          {lab.nom_generique}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600">
+                          {lab.nb_noms}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table className="min-w-full text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold tracking-wide text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Nom catalogue</th>
+                    <th className="px-4 py-3">Source</th>
+                    <th className="px-4 py-3">Classer sous</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loading && items.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={3}
+                        className="px-4 py-10 text-center text-slate-500"
+                      >
+                        Chargement…
+                      </td>
+                    </tr>
+                  ) : null}
+                  {!loading && items.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={3}
+                        className="px-4 py-10 text-center text-slate-500"
+                      >
+                        Aucun laboratoire non classé
+                        {submittedQuery ? ' pour cette recherche' : ''}.
+                      </td>
+                    </tr>
+                  ) : null}
+                  {items.map((row) => (
+                    <tr key={row.id}>
+                      <td className="px-4 py-3 font-medium text-slate-900">
+                        {row.nom_laboratoire}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-600">
+                        {row.table_source}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex max-w-sm gap-2">
+                          <input
+                            type="text"
+                            value={assignDrafts[row.id] ?? ''}
+                            onChange={(e) =>
+                              setAssignDrafts((prev) => ({
+                                ...prev,
+                                [row.id]: e.target.value,
+                              }))
+                            }
+                            maxLength={100}
+                            placeholder="Nom générique…"
+                            className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none ring-teal-700/20 focus:ring-2"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingId === row.id}
+                            onClick={() => handleAssign(row.id)}
+                            className="rounded-lg bg-teal-800 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-teal-900 disabled:opacity-60"
+                          >
+                            {savingId === row.id ? '…' : 'OK'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-3 border-t border-slate-100 px-4 py-3">
@@ -300,18 +344,17 @@ export default function LaboratoiresPage() {
         </section>
       </main>
 
-      {selectedId ? (
+      {selectedGenerique ? (
         <div className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md sm:static sm:z-auto sm:max-w-none">
           <button
             type="button"
             className="flex-1 bg-slate-900/30 sm:hidden"
             aria-label="Fermer le panneau"
-            onClick={() => setSelectedId(null)}
+            onClick={() => setSelectedGenerique(null)}
           />
           <LaboratoireDetailPanel
-            laboratoireId={selectedId}
-            onClose={() => setSelectedId(null)}
-            onToast={showToast}
+            nomGenerique={selectedGenerique}
+            onClose={() => setSelectedGenerique(null)}
           />
         </div>
       ) : null}

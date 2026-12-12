@@ -721,7 +721,11 @@ export async function searchScans(
           OR COALESCE(
             NULLIF(TRIM(m.laboratoire), ''),
             NULLIF(TRIM(p.laboratoire), '')
-          ) ILIKE ${labFilter}
+          ) IN (
+            SELECT lr.nom_laboratoire
+            FROM laboratoires_ref lr
+            WHERE lr.nom_generique = ${labFilter}
+          )
         )
       ORDER BY
         s.date_peremption ASC NULLS LAST,
@@ -746,34 +750,20 @@ export async function searchScans(
 }
 
 /**
- * Laboratoires distincts présents dans le stock accessible.
- * Filtré par zones pour le staff (évite la fuite inter-zones).
+ * Noms génériques distincts (laboratoires_ref) pour la liste déroulante.
+ * Les noms non classés (nom_generique NULL) sont exclus.
  * @param {string} pharmacyId
- * @param {ZoneScope | null} [zoneScope]
+ * @param {ZoneScope | null} [zoneScope] — conservé pour compatibilité API ; non utilisé
  * @returns {Promise<string[]>}
  */
 export async function listLaboratoires(pharmacyId, zoneScope = null) {
-  const scope = effectiveZoneScope(zoneScope)
+  void zoneScope
   const [rows] = await withPharmacyImpl(pharmacyId, [
     sqlImpl`
-      SELECT DISTINCT
-        COALESCE(
-          NULLIF(TRIM(m.laboratoire), ''),
-          NULLIF(TRIM(p.laboratoire), '')
-        ) AS laboratoire
-      FROM scans s
-      LEFT JOIN medicaments_ref m
-        ON TRIM(m.cip13::text) = TRIM(s.code_gtin::text)
-      LEFT JOIN parapharma_ref p
-        ON TRIM(p.gtin::text) = TRIM(s.code_gtin::text)
-      WHERE COALESCE(
-        NULLIF(TRIM(m.laboratoire), ''),
-        NULLIF(TRIM(p.laboratoire), '')
-      ) IS NOT NULL
-        AND (
-          ${scope.isAdmin}::boolean
-          OR s.zone_id = ANY(${scope.zoneIds}::int[])
-        )
+      SELECT DISTINCT lr.nom_generique AS laboratoire
+      FROM laboratoires_ref lr
+      WHERE lr.nom_generique IS NOT NULL
+        AND NULLIF(TRIM(lr.nom_generique), '') IS NOT NULL
       ORDER BY 1 ASC
     `,
   ])

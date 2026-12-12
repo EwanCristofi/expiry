@@ -1,15 +1,13 @@
 /**
- * Lot 1 — client admin laboratoires (liste, création, alias, 409).
- * Mock fetch — aucun appel réseau réel.
+ * Client admin laboratoires M029 — mock fetch, aucun réseau.
  */
 import assert from 'node:assert/strict'
 import { afterEach, describe, it } from 'node:test'
 import {
-  createLaboratoire,
-  createLaboratoireAlias,
-  formatLaboratoireConflictMessage,
-  getLaboratoire,
+  getLaboratoireGenerique,
   listLaboratoires,
+  listUnclassifiedLaboratoires,
+  setLaboratoireGenerique,
 } from './adminLaboratoiresService.js'
 
 const originalFetch = globalThis.fetch
@@ -21,13 +19,10 @@ afterEach(() => {
 /**
  * @param {number} status
  * @param {unknown} body
- * @param {{ method?: string, urlIncludes?: string }} [expect]
+ * @param {{ method?: string, urlIncludes?: string | RegExp }} [expect]
  */
 function mockFetchJson(status, body, expect = {}) {
-  /** @type {RequestInit[]} */
-  const calls = []
   globalThis.fetch = async (input, init = {}) => {
-    calls.push(init)
     const url = String(input)
     if (expect.urlIncludes) {
       assert.match(url, new RegExp(expect.urlIncludes))
@@ -50,134 +45,71 @@ function mockFetchJson(status, body, expect = {}) {
       },
     }
   }
-  return calls
 }
 
-describe('Lot 1 — adminLaboratoiresService', () => {
-  it('liste avec recherche et pagination', async () => {
+describe('adminLaboratoiresService M029', () => {
+  it('liste génériques', async () => {
     mockFetchJson(
       200,
       {
         total: 1,
-        limit: 50,
-        offset: 0,
-        items: [
-          {
-            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
-            nom_canonique: 'Pfizer',
-            nom_normalise: 'pfizer',
-            created_at: '2024-01-01T00:00:00.000Z',
-            updated_at: '2024-01-01T00:00:00.000Z',
-          },
-        ],
+        items: [{ nom_generique: 'Pfizer', nb_noms: 2 }],
       },
-      { method: 'GET', urlIncludes: 'q=pfizer.*limit=50.*offset=0' },
+      { method: 'GET', urlIncludes: 'q=pf.*limit=50' },
     )
-
-    const data = await listLaboratoires({ q: 'pfizer', limit: 50, offset: 0 })
-    assert.equal(data.total, 1)
-    assert.equal(data.items[0].nom_canonique, 'Pfizer')
+    const data = await listLaboratoires({ q: 'pf', limit: 50, offset: 0 })
+    assert.equal(data.items[0].nom_generique, 'Pfizer')
   })
 
-  it('création réussie', async () => {
-    mockFetchJson(
-      201,
-      {
-        laboratoire: {
-          id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
-          nom_canonique: 'Sanofi',
-          nom_normalise: 'sanofi',
-          created_at: '2024-01-01T00:00:00.000Z',
-          updated_at: '2024-01-01T00:00:00.000Z',
-        },
-      },
-      { method: 'POST', urlIncludes: '/api/admin/laboratoires$' },
-    )
-    const lab = await createLaboratoire('Sanofi')
-    assert.equal(lab.nom_canonique, 'Sanofi')
-  })
-
-  it('affichage erreur 409 nom + existing', async () => {
-    mockFetchJson(409, {
-      error: 'Un laboratoire avec ce nom existe déjà',
-      code: 'LABORATOIRE_NOM_CONFLICT',
-      existing: {
-        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
-        nom_canonique: 'Pfizer',
-        nom_normalise: 'pfizer',
-      },
-    })
-
-    await assert.rejects(() => createLaboratoire('pfizer'), (err) => {
-      assert.equal(err.status, 409)
-      assert.equal(
-        formatLaboratoireConflictMessage(err),
-        'Ce nom est déjà utilisé par « Pfizer ».',
-      )
-      return true
-    })
-  })
-
-  it('consultation alias via getLaboratoire', async () => {
-    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+  it('non classés + get + set', async () => {
     mockFetchJson(
       200,
       {
-        laboratoire: {
-          id,
-          nom_canonique: 'Pfizer',
-          nom_normalise: 'pfizer',
-          created_at: null,
-          updated_at: null,
-        },
-        aliases: [
+        total: 1,
+        items: [
           {
-            id: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1',
-            laboratoire_id: id,
-            alias: 'Pfizer FR',
-            alias_normalise: 'pfizer fr',
-            source: 'manuel',
-            created_at: null,
+            id: 'a',
+            nom_laboratoire: 'CODIFRA',
+            table_source: 'parapharma_ref',
+            nom_generique: null,
           },
         ],
       },
-      { method: 'GET', urlIncludes: `/api/admin/laboratoires/${id}` },
+      { urlIncludes: '/api/admin/laboratoires/unclassified' },
     )
-    const detail = await getLaboratoire(id)
-    assert.equal(detail.aliases.length, 1)
-    assert.equal(detail.aliases[0].source, 'manuel')
-  })
+    const unclassified = await listUnclassifiedLaboratoires()
+    assert.equal(unclassified.items[0].nom_laboratoire, 'CODIFRA')
 
-  it('ajout alias + message 409', async () => {
-    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
     mockFetchJson(
-      201,
+      200,
       {
-        alias: {
-          id: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1',
-          laboratoire_id: id,
-          alias: 'PFZ',
-          alias_normalise: 'pfz',
-          source: 'manuel',
-          created_at: null,
+        nom_generique: 'Pfizer',
+        rows: [
+          {
+            id: 'b',
+            nom_laboratoire: 'PFIZER',
+            table_source: 'medicaments_ref',
+          },
+        ],
+      },
+      { urlIncludes: '/api/admin/laboratoires/generique' },
+    )
+    const detail = await getLaboratoireGenerique('Pfizer')
+    assert.equal(detail.rows[0].table_source, 'medicaments_ref')
+
+    mockFetchJson(
+      200,
+      {
+        row: {
+          id: 'a',
+          nom_generique: 'Codifra',
+          nom_laboratoire: 'CODIFRA',
+          table_source: 'parapharma_ref',
         },
       },
-      { method: 'POST', urlIncludes: `/aliases` },
+      { method: 'PATCH', urlIncludes: '/api/admin/laboratoires/rows/a' },
     )
-    const alias = await createLaboratoireAlias(id, 'PFZ')
-    assert.equal(alias.alias, 'PFZ')
-
-    mockFetchJson(409, {
-      error: 'Cet alias est déjà associé à un laboratoire',
-      code: 'LABORATOIRE_ALIAS_CONFLICT',
-      existing: { id: 'x', nom_canonique: 'Autre' },
-    })
-    await assert.rejects(() => createLaboratoireAlias(id, 'PFZ'), (err) => {
-      assert.match(
-        formatLaboratoireConflictMessage(err),
-        /déjà associé à « Autre »/,
-      )
-      return true
-    })
+    const row = await setLaboratoireGenerique('a', 'Codifra')
+    assert.equal(row.nom_generique, 'Codifra')
   })
 })
