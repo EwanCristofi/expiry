@@ -1418,6 +1418,73 @@ describe('Logs — aucune fuite de données sensibles', () => {
     assert.doesNotMatch(JSON.stringify(meta), /leak@example|SuperSecret|postgres:\/\/|eyJhbGci/)
   })
 
+  it('TEMP 42501 — journalise pgMessage/schema/table/column/routine uniquement', () => {
+    const err = new Error('permission denied for table laboratoires_ref')
+    err.code = '42501'
+    err.schema = 'public'
+    err.table = 'laboratoires_ref'
+    err.column = undefined
+    err.routine = 'ExecCheckRTPerms'
+    err.detail = SENTINELS.email
+    err.stack = `Error: ${SENTINELS.password}\n    at secret`
+    err.password = SENTINELS.password
+    err.connectionString = SENTINELS.dbUrl
+
+    const meta = buildSafeErrorLogMeta(
+      err,
+      { status: 500 },
+      { path: '/api/admin/laboratoires' },
+    )
+    assert.equal(meta.pgCode, '42501')
+    assert.equal(meta.pgDiag42501, true)
+    assert.equal(meta.pgMessage, 'permission denied for table laboratoires_ref')
+    assert.equal(meta.pgSchema, 'public')
+    assert.equal(meta.pgTable, 'laboratoires_ref')
+    assert.equal(meta.pgRoutine, 'ExecCheckRTPerms')
+    assert.equal('pgColumn' in meta, false)
+    assert.equal('detail' in meta, false)
+    assert.equal('stack' in meta, false)
+    assert.equal('password' in meta, false)
+    assert.equal('connectionString' in meta, false)
+    assert.equal('message' in meta, false)
+    assert.doesNotMatch(
+      JSON.stringify(meta),
+      /leak@example|SuperSecret|postgres:\/\/|eyJhbGci|re_test_sentinel/,
+    )
+  })
+
+  it('TEMP 42501 — lit la cause si HttpError encapsule Neon ; cause conservée', () => {
+    const cause = {
+      code: '42501',
+      message: 'permission denied for schema public',
+      schema: 'public',
+    }
+    const err = internalHttpError(cause)
+    assert.equal(err.cause, cause)
+    assert.equal(err.message, GENERIC_HTTP_ERROR_MESSAGE)
+
+    const meta = buildSafeErrorLogMeta(err, { status: 500 })
+    assert.equal(meta.pgCode, '42501')
+    assert.equal(meta.pgDiag42501, true)
+    assert.equal(meta.pgMessage, 'permission denied for schema public')
+    assert.equal(meta.pgSchema, 'public')
+    assert.equal(classifyHttpError(err).message, GENERIC_HTTP_ERROR_MESSAGE)
+  })
+
+  it('non-42501 — toujours sans pgMessage', () => {
+    const err = {
+      code: '23505',
+      message: SENTINELS.pg,
+      schema: 'public',
+      table: 'users',
+    }
+    const meta = buildSafeErrorLogMeta(err, { status: 500 })
+    assert.equal(meta.pgCode, '23505')
+    assert.equal('pgMessage' in meta, false)
+    assert.equal('pgDiag42501' in meta, false)
+    assert.equal('pgTable' in meta, false)
+  })
+
   it('F09-03 — UUID valide propagé dans buildSafeErrorLogMeta', () => {
     const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
     const meta = buildSafeErrorLogMeta(
