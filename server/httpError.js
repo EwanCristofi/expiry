@@ -44,67 +44,6 @@ function pickSqlState(value) {
   return undefined
 }
 
-/** Plafond temporaire pour éviter des dumps énormes dans les logs Vercel. */
-const PG_42501_MESSAGE_MAX_LEN = 500
-
-/**
- * TEMPORAIRE diagnostic 42501 — à retirer après analyse Production.
- * Ne lit que code/message/schema/table/column/routine (pas detail/hint/stack/query).
- * @param {unknown} err
- * @returns {object | null}
- */
-function pickPg42501Source(err) {
-  if (!err || typeof err !== 'object') return null
-  const e = /** @type {{ code?: unknown, cause?: unknown }} */ (err)
-  if (pickSqlState(e) === '42501') return e
-  if (
-    e.cause &&
-    typeof e.cause === 'object' &&
-    pickSqlState(e.cause) === '42501'
-  ) {
-    return e.cause
-  }
-  return null
-}
-
-/**
- * @param {Record<string, unknown>} meta
- * @param {unknown} err
- */
-function appendTemporaryPg42501Diagnostics(meta, err) {
-  const source = pickPg42501Source(err)
-  if (!source) return
-
-  const src = /** @type {{
-    message?: unknown
-    schema?: unknown
-    table?: unknown
-    column?: unknown
-    routine?: unknown
-  }} */ (source)
-
-  meta.pgDiag42501 = true
-
-  if (typeof src.message === 'string' && src.message.length > 0) {
-    meta.pgMessage =
-      src.message.length > PG_42501_MESSAGE_MAX_LEN
-        ? src.message.slice(0, PG_42501_MESSAGE_MAX_LEN)
-        : src.message
-  }
-
-  for (const [key, outKey] of [
-    ['schema', 'pgSchema'],
-    ['table', 'pgTable'],
-    ['column', 'pgColumn'],
-    ['routine', 'pgRoutine'],
-  ]) {
-    const v = src[/** @type {'schema' | 'table' | 'column' | 'routine'} */ (key)]
-    if (typeof v === 'string' && v.length > 0 && v.length <= 128) {
-      meta[outKey] = v
-    }
-  }
-}
-
 /** UUID (crypto.randomUUID) — charset + forme stricts, max 128. */
 const REQUEST_ID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -123,8 +62,6 @@ export function sanitizeRequestId(value) {
 
 /**
  * Métadonnées de log sûres (jamais de message, stack, detail, PII).
- * Exception TEMPORAIRE : pour SQLSTATE 42501 uniquement, pgMessage +
- * pgSchema/pgTable/pgColumn/pgRoutine si présents sur err ou err.cause.
  * @param {unknown} err
  * @param {{ status: number }} classified
  * @param {{ method?: string, path?: string, requestId?: string }} [request]
@@ -152,7 +89,6 @@ export function buildSafeErrorLogMeta(err, classified, request = {}) {
   }
   const requestId = sanitizeRequestId(request.requestId)
   if (requestId) meta.requestId = requestId
-  appendTemporaryPg42501Diagnostics(meta, err)
   return meta
 }
 
