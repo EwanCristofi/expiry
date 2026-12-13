@@ -72,6 +72,11 @@ import {
   listAdminLaboratoiresUnclassified,
   setAdminLaboratoireGenerique,
 } from './adminLaboratoires.js'
+import {
+  applyAdminParapharmaImport,
+  previewAdminParapharmaImport,
+  publicPreview,
+} from './adminParapharmaImport.js'
 import { isPlatformAdmin } from './platformAdmin.js'
 import {
   parseOptionalExpiryStatusQuery,
@@ -652,6 +657,56 @@ app.patch(
       return c.json({ row })
     } catch (err) {
       return respondError(c, err, 'api/admin/laboratoires/rows/:id')
+    }
+  },
+)
+
+app.post(
+  '/api/admin/parapharma-import/preview',
+  requireAuth,
+  requirePlatformAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const body = await c.req.json()
+      const csvText = body?.csvText
+      if (typeof csvText !== 'string') {
+        return jsonError(c, 400, 'Le contenu CSV est obligatoire')
+      }
+      const preview = await previewAdminParapharmaImport({
+        pharmacyId: auth.pharmacyId,
+        csvRaw: csvText,
+      })
+      return c.json(publicPreview(preview))
+    } catch (err) {
+      return respondError(c, err, 'api/admin/parapharma-import/preview')
+    }
+  },
+)
+
+app.post(
+  '/api/admin/parapharma-import/apply',
+  requireAuth,
+  requirePlatformAdmin,
+  async (c) => {
+    try {
+      const auth = c.get('auth')
+      const body = await c.req.json()
+      const csvText = body?.csvText
+      if (typeof csvText !== 'string') {
+        return jsonError(c, 400, 'Le contenu CSV est obligatoire')
+      }
+      const confirm = body?.confirm
+      if (confirm !== true) {
+        return jsonError(c, 400, 'Confirmation d’import requise')
+      }
+      const result = await applyAdminParapharmaImport({
+        pharmacyId: auth.pharmacyId,
+        csvRaw: csvText,
+      })
+      return c.json(result)
+    } catch (err) {
+      return respondError(c, err, 'api/admin/parapharma-import/apply')
     }
   },
 )

@@ -56,7 +56,7 @@ export default function AdminLayout() {
         </div>
         <div className="mx-auto max-w-6xl px-4 pb-4">
           <div
-            className="grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1 sm:inline-grid sm:w-auto"
+            className="grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1 sm:inline-grid sm:w-auto sm:grid-cols-3"
             role="tablist"
             aria-label="Sections administration"
           >
@@ -65,6 +65,9 @@ export default function AdminLayout() {
             </NavLink>
             <NavLink to="/admin/laboratoires" className={navClass}>
               Laboratoires
+            </NavLink>
+            <NavLink to="/admin/import-parapharmacie" className={navClass}>
+              Import parapharmacie
             </NavLink>
           </div>
         </div>

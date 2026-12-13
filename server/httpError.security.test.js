@@ -1097,13 +1097,19 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
   })
 
   it('forgot-password SQL → 500 générique', async () => {
+    // Ne pas dépendre de l’absence de DATABASE_URL : si Neon est joignable,
+    // findUserByEmail(null) renverrait 200 anti-énumération au lieu d’un 500 SQL.
+    setAuthSqlFactoryForTests(() => {
+      function sql() {
+        return Promise.reject(new Error('syntax error'))
+      }
+      return sql
+    })
     const res = await app.request('http://localhost/api/auth/forgot-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'a@b.c' }),
     })
-    // Sans store mock via options (route n’injecte pas) : createSql échoue sans DATABASE_URL
-    // → 500 générique (pas de message technique).
     assert.equal(res.status, 500)
     const body = await res.json()
     assert.equal(body.error, GENERIC_HTTP_ERROR_MESSAGE)
@@ -1111,7 +1117,14 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
   })
 
   it('reset-password SQL → 500 générique', async () => {
-    // Route appelle store Neon → DATABASE_URL absente → interne
+    // Injecter l’échec SQL : sans mock, un lookup Neon réussi sur jeton inconnu
+    // renvoie 400 métier (« invalide ou a expiré ») au lieu de 500.
+    setAuthSqlFactoryForTests(() => {
+      function sql() {
+        return Promise.reject(new Error('neon connection refused'))
+      }
+      return sql
+    })
     const res = await app.request('http://localhost/api/auth/reset-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1119,7 +1132,7 @@ describe('HTTP — frontières app.js / api/index.js / cron', () => {
     })
     assert.equal(res.status, 500)
     const body = await res.json()
-    assertNoLeak(body, 'DATABASE_URL')
+    assertNoLeak(body, 'neon connection refused')
   })
 
   it('admin pharmacie introuvable → 404 métier (HTTP)', async () => {
