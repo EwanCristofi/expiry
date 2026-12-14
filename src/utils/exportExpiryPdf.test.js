@@ -7,7 +7,11 @@ import {
   EXPIRY_PDF_MAX_ITEMS,
   EXPIRY_PDF_PAGE_SIZE,
   EXPIRY_PDF_TOO_LARGE_MESSAGE,
+  collapseSpacedLetters,
   fetchExportItems,
+  formatPdfGtin,
+  generateSearchPdf,
+  normalizePdfText,
 } from './exportExpiryPdf.js'
 
 /** @type {typeof globalThis.fetch | undefined} */
@@ -131,6 +135,77 @@ describe('F-07 — fetchExportItems pagination', () => {
         err instanceof Error &&
         err.message === EXPIRY_PDF_TOO_LARGE_MESSAGE &&
         err.code === 'EXPIRY_PDF_TOO_LARGE',
+    )
+  })
+})
+
+describe('PDF recherche — EAN / accents / espaces', () => {
+  it('formatPdfGtin conserve les zéros initiaux (jamais Number)', () => {
+    assert.equal(formatPdfGtin('03400930000007'), '03400930000007')
+    assert.equal(formatPdfGtin(' 3400930000007 '), '3400930000007')
+    assert.equal(formatPdfGtin(null), '—')
+    assert.equal(formatPdfGtin(''), '—')
+    // Number perdrait le zéro ; String côté helper ne doit pas passer par Number.
+    assert.notEqual(formatPdfGtin('0123456789012'), String(Number('0123456789012')))
+  })
+
+  it('normalizePdfText : NFC (diacritiques combinants → pas de ÿ)', () => {
+    const nfd = 'Pa\u0302te rafrai\u0302chissante'
+    const out = normalizePdfText(nfd)
+    assert.equal(out, 'Pâte rafraîchissante')
+    assert.equal(out.normalize('NFC'), out)
+    assert.doesNotMatch(out, /\u0302/)
+    assert.doesNotMatch(out, /\u00ff/i)
+  })
+
+  it('normalizePdfText : accents français NFC préservés', () => {
+    assert.equal(normalizePdfText('polyéthylène'), 'polyéthylène')
+    assert.equal(normalizePdfText('âge'), 'âge')
+    assert.equal(normalizePdfText('œufs'), 'œufs')
+  })
+
+  it('collapseSpacedLetters : suites lettre-à-lettre seulement', () => {
+    assert.equal(collapseSpacedLetters('B I O L A N E E X P'), 'BIOLANEEXP')
+    assert.equal(collapseSpacedLetters('BIOLANE EXP'), 'BIOLANE EXP')
+    assert.equal(
+      collapseSpacedLetters('Gel rafraîchissant visage'),
+      'Gel rafraîchissant visage',
+    )
+    assert.equal(collapseSpacedLetters('B I O L A N E   E X P'), 'BIOLANE EXP')
+    assert.equal(
+      normalizePdfText('Pa\u0302te hydratante B I O L A N E'),
+      'Pâte hydratante BIOLANE',
+    )
+  })
+
+  it('generateSearchPdf : EAN en 1re colonne + texte normalisé', () => {
+    const gtin = '03400930000007'
+    const result = generateSearchPdf({
+      pharmacyName: 'Pharmacie Test',
+      filtersSummary: 'Mot-clé : « pâte »',
+      items: [
+        {
+          code_gtin: gtin,
+          nom_produit: 'Pa\u0302te hydratante B I O L A N E',
+          laboratoire: 'LABO ÉTÉ',
+          nom_zone: 'Zone A',
+          date_peremption: '2027-06-15',
+        },
+        {
+          code_gtin: '3400930000007',
+          nom_produit: 'Produit long '.repeat(12).trim(),
+          laboratoire: 'LAB',
+          nom_zone: 'Réserve',
+          date_peremption: '2027-01-01',
+        },
+      ],
+    })
+    assert.equal(result.count, 2)
+    assert.match(result.filename, /^Expiry_Recherche_\d{4}-\d{2}-\d{2}\.pdf$/)
+    assert.equal(formatPdfGtin(gtin), gtin)
+    assert.equal(
+      normalizePdfText('Pa\u0302te hydratante B I O L A N E'),
+      'Pâte hydratante BIOLANE',
     )
   })
 })

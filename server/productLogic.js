@@ -737,7 +737,8 @@ export async function searchScans(
 
   return rows.map((row) => ({
     id: String(row.id),
-    code_gtin: row.code_gtin,
+    // Toujours string : conserve les zéros initiaux (jamais Number).
+    code_gtin: row.code_gtin == null ? '' : String(row.code_gtin),
     nom_produit: String(fixMojibake(row.nom_produit) ?? ''),
     date_peremption: formatScanDate(row.date_peremption),
     quantite: Number(row.quantite ?? 1),

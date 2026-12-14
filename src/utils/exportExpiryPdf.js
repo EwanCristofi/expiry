@@ -109,6 +109,54 @@ function formatFileDate(date = new Date()) {
   return `${y}-${m}-${d}`
 }
 
+/**
+ * EAN/GTIN pour PDF : toujours une chaîne (jamais Number — conserve les zéros).
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function formatPdfGtin(value) {
+  if (value == null) return '—'
+  const raw = String(value).trim()
+  if (!raw) return '—'
+  return raw
+}
+
+/**
+ * Réduit les suites « B I O L A N E » (lettres isolées séparées d’un espace)
+ * sans toucher aux espaces normaux entre mots (« BIOLANE EXP »).
+ * @param {string} value
+ * @returns {string}
+ */
+export function collapseSpacedLetters(value) {
+  const s = String(value ?? '')
+  if (!s.includes(' ')) return s
+  // Mots séparés par ≥2 espaces : normaliser indépendamment (BIOLANE / EXP).
+  // Au sein d’un mot : suites d’au moins 3 mono-caractères séparés d’un seul espace.
+  return s
+    .split(/ {2,}/)
+    .map((part) =>
+      part.replace(
+        /(?<![^\s])(?:[\p{L}\p{N}] ){2,}[\p{L}\p{N}](?![^\s])/gu,
+        (run) => run.replace(/ /g, ''),
+      ),
+    )
+    .join(' ')
+}
+
+/**
+ * Texte PDF : NFC (évite ÿ via diacritiques combinants + Helvetica/jsPDF)
+ * puis collapse des espaces anormaux lettre-à-lettre.
+ * Ne remplace pas les ÿ déjà présents en base (corruption source).
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function normalizePdfText(value) {
+  if (value == null) return '—'
+  const raw = String(value).normalize('NFC').trim()
+  if (!raw) return '—'
+  return collapseSpacedLetters(raw)
+}
+
 function throwPdfTooLarge() {
   const err = new Error(EXPIRY_PDF_TOO_LARGE_MESSAGE)
   err.code = 'EXPIRY_PDF_TOO_LARGE'
@@ -233,20 +281,18 @@ export function generateExpiryPdf({ pharmacyName, items, reportTitle }) {
   doc.setFont('helvetica', 'normal')
   doc.setFontSize(11)
   doc.setTextColor(30, 41, 59)
-  const pharmacyLabel = String(pharmacyName || 'Pharmacie')
-    .trim()
-    .toUpperCase()
+  const pharmacyLabel = normalizePdfText(pharmacyName || 'Pharmacie').toUpperCase()
   doc.text(pharmacyLabel, marginX, 25)
 
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(12)
   doc.setTextColor(15, 23, 42)
-  doc.text(reportTitle, marginX, 36)
+  doc.text(String(reportTitle ?? '').normalize('NFC'), marginX, 36)
 
   doc.setFont('helvetica', 'normal')
   doc.setFontSize(9)
   doc.setTextColor(71, 85, 105)
-  doc.text(`Édité le ${formatEditionDate(now)}`, marginX, 42)
+  doc.text(`Édité le ${formatEditionDate(now)}`.normalize('NFC'), marginX, 42)
   doc.text(
     `${items.length} référence${items.length === 1 ? '' : 's'}`,
     pageWidth - marginX,
@@ -256,9 +302,9 @@ export function generateExpiryPdf({ pharmacyName, items, reportTitle }) {
 
   const tableBody = items.map((item) => [
     formatExpiryMonthYear(item.date_peremption),
-    item.nom_zone || '—',
-    item.nom_produit || '—',
-    item.code_gtin || '—',
+    normalizePdfText(item.nom_zone),
+    normalizePdfText(item.nom_produit),
+    formatPdfGtin(item.code_gtin),
     '',
   ])
 
@@ -285,6 +331,7 @@ export function generateExpiryPdf({ pharmacyName, items, reportTitle }) {
       lineColor: [203, 213, 225],
       lineWidth: 0.2,
       valign: 'middle',
+      overflow: 'linebreak',
     },
     headStyles: {
       fillColor: [15, 118, 110],
@@ -365,23 +412,21 @@ export function generateSearchPdf({
   doc.setFont('helvetica', 'normal')
   doc.setFontSize(11)
   doc.setTextColor(30, 41, 59)
-  const pharmacyLabel = String(pharmacyName || 'Pharmacie')
-    .trim()
-    .toUpperCase()
+  const pharmacyLabel = normalizePdfText(pharmacyName || 'Pharmacie').toUpperCase()
   doc.text(pharmacyLabel, marginX, 25)
 
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(12)
   doc.setTextColor(15, 23, 42)
-  doc.text('Recherche — liste filtrée', marginX, 36)
+  doc.text('Recherche — liste filtrée'.normalize('NFC'), marginX, 36)
 
   doc.setFont('helvetica', 'normal')
   doc.setFontSize(9)
   doc.setTextColor(71, 85, 105)
   let metaY = 42
-  doc.text(`Édité le ${formatEditionDate(now)}`, marginX, metaY)
+  doc.text(`Édité le ${formatEditionDate(now)}`.normalize('NFC'), marginX, metaY)
   doc.text(
-    `${items.length} référence${items.length === 1 ? '' : 's'}`,
+    `${items.length} référence${items.length === 1 ? '' : 's'}`.normalize('NFC'),
     pageWidth - marginX,
     metaY,
     { align: 'right' },
@@ -389,23 +434,24 @@ export function generateSearchPdf({
 
   if (filtersSummary) {
     metaY += 5
-    doc.text(filtersSummary, marginX, metaY)
+    doc.text(String(filtersSummary).normalize('NFC'), marginX, metaY)
   }
 
   const tableBody = items.map((item) => [
-    item.nom_produit || '—',
-    item.laboratoire || '—',
-    item.nom_zone || '—',
+    formatPdfGtin(item.code_gtin),
+    normalizePdfText(item.nom_produit),
+    normalizePdfText(item.laboratoire),
+    normalizePdfText(item.nom_zone),
     formatExpiryMonthYear(item.date_peremption),
   ])
 
   autoTable(doc, {
     startY: metaY + 6,
     margin: { left: marginX, right: marginX },
-    head: [['Nom', 'Laboratoire', 'Zone', 'Péremption']],
+    head: [['EAN', 'Nom', 'Laboratoire', 'Zone', 'Péremption']],
     body: tableBody.length
       ? tableBody
-      : [['Aucun résultat pour ces filtres', '—', '—', '—']],
+      : [['—', 'Aucun résultat pour ces filtres', '—', '—', '—']],
     styles: {
       font: 'helvetica',
       fontSize: 8,
@@ -414,6 +460,7 @@ export function generateSearchPdf({
       lineColor: [203, 213, 225],
       lineWidth: 0.2,
       valign: 'middle',
+      overflow: 'linebreak',
     },
     headStyles: {
       fillColor: [15, 118, 110],
@@ -425,10 +472,11 @@ export function generateSearchPdf({
       fillColor: [248, 250, 252],
     },
     columnStyles: {
-      0: { cellWidth: 'auto' },
-      1: { cellWidth: 42 },
-      2: { cellWidth: 32 },
-      3: { cellWidth: 24, halign: 'center' },
+      0: { cellWidth: 34, font: 'courier', fontSize: 7 },
+      1: { cellWidth: 'auto' },
+      2: { cellWidth: 36 },
+      3: { cellWidth: 28 },
+      4: { cellWidth: 22, halign: 'center' },
     },
   })
 
