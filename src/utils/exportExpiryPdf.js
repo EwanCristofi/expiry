@@ -256,6 +256,26 @@ export async function fetchExportItems({
 }
 
 /**
+ * Lignes du tableau PDF péremptions (ExportPdfModal) — texte déjà normalisé.
+ * @param {Array<{
+ *   date_peremption: string,
+ *   nom_zone: string | null,
+ *   nom_produit: string,
+ *   code_gtin: string,
+ * }>} items
+ * @returns {Array<[string, string, string, string, string]>}
+ */
+export function mapExpiryPdfBodyRows(items) {
+  return (items ?? []).map((item) => [
+    formatExpiryMonthYear(item.date_peremption),
+    normalizePdfText(item.nom_zone),
+    normalizePdfText(item.nom_produit),
+    formatPdfGtin(item.code_gtin),
+    '',
+  ])
+}
+
+/**
  * @param {{
  *   pharmacyName: string,
  *   items: Array<{
@@ -294,19 +314,13 @@ export function generateExpiryPdf({ pharmacyName, items, reportTitle }) {
   doc.setTextColor(71, 85, 105)
   doc.text(`Édité le ${formatEditionDate(now)}`.normalize('NFC'), marginX, 42)
   doc.text(
-    `${items.length} référence${items.length === 1 ? '' : 's'}`,
+    `${items.length} référence${items.length === 1 ? '' : 's'}`.normalize('NFC'),
     pageWidth - marginX,
     42,
     { align: 'right' },
   )
 
-  const tableBody = items.map((item) => [
-    formatExpiryMonthYear(item.date_peremption),
-    normalizePdfText(item.nom_zone),
-    normalizePdfText(item.nom_produit),
-    formatPdfGtin(item.code_gtin),
-    '',
-  ])
+  const tableBody = mapExpiryPdfBodyRows(items)
 
   autoTable(doc, {
     startY: 48,
@@ -318,7 +332,7 @@ export function generateExpiryPdf({ pharmacyName, items, reportTitle }) {
         'Désignation',
         'Code CIP/EAN',
         'Contrôle',
-      ],
+      ].map((label) => String(label).normalize('NFC')),
     ],
     body: tableBody.length
       ? tableBody

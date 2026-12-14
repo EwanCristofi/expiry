@@ -10,7 +10,9 @@ import {
   collapseSpacedLetters,
   fetchExportItems,
   formatPdfGtin,
+  generateExpiryPdf,
   generateSearchPdf,
+  mapExpiryPdfBodyRows,
   normalizePdfText,
 } from './exportExpiryPdf.js'
 
@@ -207,5 +209,89 @@ describe('PDF recherche — EAN / accents / espaces', () => {
       normalizePdfText('Pa\u0302te hydratante B I O L A N E'),
       'Pâte hydratante BIOLANE',
     )
+  })
+})
+
+describe('PDF péremptions (ExportPdfModal) — accents / espaces', () => {
+  it('mapExpiryPdfBodyRows : NFC, lettres espacées, espaces mots, EAN', () => {
+    const rows = mapExpiryPdfBodyRows([
+      {
+        date_peremption: '2027-06-15',
+        nom_zone: 'Re\u0301serve',
+        nom_produit: 'Pa\u0302te hydratante B I O L A N E   E X P',
+        code_gtin: '03400930000007',
+      },
+      {
+        date_peremption: '2027-01-01',
+        nom_zone: 'Zone A',
+        nom_produit: 'Gel rafraîchissant polyéthylène œufs',
+        code_gtin: '3400930000007',
+      },
+      {
+        date_peremption: '2027-03-01',
+        nom_zone: null,
+        nom_produit: 'BIOLANE EXP',
+        code_gtin: null,
+      },
+    ])
+
+    assert.deepEqual(rows[0], [
+      '06/2027',
+      'Réserve',
+      'Pâte hydratante BIOLANE EXP',
+      '03400930000007',
+      '',
+    ])
+    assert.deepEqual(rows[1], [
+      '01/2027',
+      'Zone A',
+      'Gel rafraîchissant polyéthylène œufs',
+      '3400930000007',
+      '',
+    ])
+    assert.deepEqual(rows[2], ['03/2027', '—', 'BIOLANE EXP', '—', ''])
+    assert.equal(rows[0][2].normalize('NFC'), rows[0][2])
+    assert.doesNotMatch(rows[0][2], /\u0302/)
+    assert.doesNotMatch(rows[0][1], /\u0301/)
+  })
+
+  it('collapseSpacedLetters : ne fusionne pas les mots séparés normalement', () => {
+    assert.equal(collapseSpacedLetters('BIOLANE EXP'), 'BIOLANE EXP')
+    assert.equal(
+      collapseSpacedLetters('Gel rafraîchissant visage'),
+      'Gel rafraîchissant visage',
+    )
+    assert.equal(collapseSpacedLetters('B I O L A N E   E X P'), 'BIOLANE EXP')
+  })
+
+  it('generateExpiryPdf : contenu normalisé sans régression structurelle', () => {
+    const items = [
+      {
+        date_peremption: '2027-06-15',
+        nom_zone: 'Réserve',
+        nom_produit: 'Pa\u0302te hydratante B I O L A N E',
+        code_gtin: '03400930000007',
+      },
+      {
+        date_peremption: '2027-01-01',
+        nom_zone: 'Zone A',
+        nom_produit: 'âge polyéthylène œufs',
+        code_gtin: '3400930000007',
+      },
+    ]
+    const rows = mapExpiryPdfBodyRows(items)
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].length, 5)
+    assert.equal(rows[0][2], 'Pâte hydratante BIOLANE')
+    assert.equal(rows[1][2], 'âge polyéthylène œufs')
+    assert.equal(rows[0][3], '03400930000007')
+
+    const result = generateExpiryPdf({
+      pharmacyName: 'Pharmacie Été',
+      reportTitle: 'Liste des péremptions — Horizon 6 mois',
+      items,
+    })
+    assert.equal(result.count, 2)
+    assert.match(result.filename, /^Expiry_Peremptions_\d{4}-\d{2}-\d{2}\.pdf$/)
   })
 })
