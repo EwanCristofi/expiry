@@ -1,7 +1,11 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Link, Navigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { requestPasswordReset } from '../services/authService.js'
+import {
+  applyLoginRobotsMeta,
+  removeLoginRobotsMeta,
+} from '../utils/loginRobotsMeta.js'
 
 export default function LoginForm() {
   const emailId = useId()
@@ -14,6 +18,11 @@ export default function LoginForm() {
   const [error, setError] = useState('')
   const [info, setInfo] = useState('')
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    applyLoginRobotsMeta(document)
+    return () => removeLoginRobotsMeta(document)
+  }, [])
 
   if (isAuthenticated) {
     return <Navigate to="/" replace />
