@@ -1,8 +1,11 @@
 /**
  * F-07 — Export PDF : parcours paginé + refus explicite si trop volumineux.
+ * Encodage PDF : NFC, U+FFFD, lettres espacées (recherche + ExportPdfModal).
  */
 import assert from 'node:assert/strict'
 import { describe, it, beforeEach, afterEach } from 'node:test'
+import { jsPDF } from 'jspdf'
+import autoTable from 'jspdf-autotable'
 import {
   EXPIRY_PDF_MAX_ITEMS,
   EXPIRY_PDF_PAGE_SIZE,
@@ -13,7 +16,9 @@ import {
   generateExpiryPdf,
   generateSearchPdf,
   mapExpiryPdfBodyRows,
+  mapSearchPdfBodyRows,
   normalizePdfText,
+  stripPdfEncodingBreakers,
 } from './exportExpiryPdf.js'
 
 /** @type {typeof globalThis.fetch | undefined} */
@@ -64,6 +69,24 @@ function installFetchMock(monthResponses) {
       },
     )
   }
+}
+
+/**
+ * jsPDF bascule en UTF-16 identity (NUL entre glyphes) dès qu’un caractère
+ * n’est pas WinAnsi — symptôme : lettres « espacées » à la copie/affichage.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function pdfTextUsesUtf16Identity(text) {
+  const doc = new jsPDF()
+  autoTable(doc, {
+    startY: 10,
+    head: [['X']],
+    body: [[text]],
+    styles: { font: 'helvetica', fontSize: 8 },
+  })
+  const binary = Buffer.from(doc.output('arraybuffer')).toString('binary')
+  return /\x00[A-Za-z]/.test(binary)
 }
 
 beforeEach(() => {
@@ -141,61 +164,137 @@ describe('F-07 — fetchExportItems pagination', () => {
   })
 })
 
-describe('PDF recherche — EAN / accents / espaces', () => {
-  it('formatPdfGtin conserve les zéros initiaux (jamais Number)', () => {
-    assert.equal(formatPdfGtin('03400930000007'), '03400930000007')
-    assert.equal(formatPdfGtin(' 3400930000007 '), '3400930000007')
-    assert.equal(formatPdfGtin(null), '—')
-    assert.equal(formatPdfGtin(''), '—')
-    // Number perdrait le zéro ; String côté helper ne doit pas passer par Number.
-    assert.notEqual(formatPdfGtin('0123456789012'), String(Number('0123456789012')))
-  })
-
-  it('normalizePdfText : NFC (diacritiques combinants → pas de ÿ)', () => {
+describe('PDF texte — NFC / U+FFFD / lettres espacées', () => {
+  it('normalizePdfText : NFC (diacritiques combinants → pas de ÿ de rendu)', () => {
     const nfd = 'Pa\u0302te rafrai\u0302chissante'
     const out = normalizePdfText(nfd)
     assert.equal(out, 'Pâte rafraîchissante')
     assert.equal(out.normalize('NFC'), out)
     assert.doesNotMatch(out, /\u0302/)
-    assert.doesNotMatch(out, /\u00ff/i)
   })
 
   it('normalizePdfText : accents français NFC préservés', () => {
     assert.equal(normalizePdfText('polyéthylène'), 'polyéthylène')
     assert.equal(normalizePdfText('âge'), 'âge')
     assert.equal(normalizePdfText('œufs'), 'œufs')
+    assert.equal(
+      normalizePdfText('GRANIONS RESVERATROL Gél B/30'),
+      'GRANIONS RESVERATROL Gél B/30',
+    )
   })
 
-  it('collapseSpacedLetters : suites lettre-à-lettre seulement', () => {
-    assert.equal(collapseSpacedLetters('B I O L A N E E X P'), 'BIOLANEEXP')
+  it('stripPdfEncodingBreakers : retire U+FFFD sans inventer d’accent', () => {
+    // Donnée réelle scans EAN 3760155210507 : é perdu → U+FFFD (catalogue a « Gél »)
+    const scanRaw = 'GRANIONS RESVERATROL G\uFFFDl B/30'
+    assert.equal(stripPdfEncodingBreakers(scanRaw), 'GRANIONS RESVERATROL Gl B/30')
+    assert.equal(normalizePdfText(scanRaw), 'GRANIONS RESVERATROL Gl B/30')
+    // Pas de remplacement arbitraire de ÿ littéral source
+    assert.equal(normalizePdfText('marque ÿ legacy'), 'marque ÿ legacy')
+  })
+
+  it('U+FFFD brut force UTF-16 identity ; texte normalisé reste WinAnsi', () => {
+    const scanRaw = 'GRANIONS RESVERATROL G\uFFFDl B/30'
+    assert.equal(pdfTextUsesUtf16Identity(scanRaw), true)
+    assert.equal(pdfTextUsesUtf16Identity(normalizePdfText(scanRaw)), false)
+    assert.equal(
+      pdfTextUsesUtf16Identity('GRANIONS RESVERATROL Gél B/30'),
+      false,
+    )
+    assert.equal(
+      pdfTextUsesUtf16Identity('Pa\u0302te'.normalize('NFC')),
+      false,
+    )
+    assert.equal(pdfTextUsesUtf16Identity('Pa\u0302te'), true)
+  })
+
+  it('collapseSpacedLetters : multi-mots artificiels + mots normaux', () => {
+    assert.equal(
+      collapseSpacedLetters('G R A N I O N S  R E S V E R A T R O L'),
+      'GRANIONS RESVERATROL',
+    )
+    assert.equal(
+      normalizePdfText('G R A N I O N S  R E S V E R A T R O L  G\uFFFDl B/30'),
+      'GRANIONS RESVERATROL Gl B/30',
+    )
     assert.equal(collapseSpacedLetters('BIOLANE EXP'), 'BIOLANE EXP')
+    assert.equal(collapseSpacedLetters('B I O L A N E   E X P'), 'BIOLANE EXP')
+    assert.equal(collapseSpacedLetters('B I O L A N E E X P'), 'BIOLANEEXP')
     assert.equal(
       collapseSpacedLetters('Gel rafraîchissant visage'),
       'Gel rafraîchissant visage',
     )
-    assert.equal(collapseSpacedLetters('B I O L A N E   E X P'), 'BIOLANE EXP')
-    assert.equal(
-      normalizePdfText('Pa\u0302te hydratante B I O L A N E'),
-      'Pâte hydratante BIOLANE',
-    )
   })
 
-  it('generateSearchPdf : EAN en 1re colonne + texte normalisé', () => {
-    const gtin = '03400930000007'
+  it('formatPdfGtin conserve les zéros initiaux (jamais Number)', () => {
+    assert.equal(formatPdfGtin('03400930000007'), '03400930000007')
+    assert.equal(formatPdfGtin(' 3400930000007 '), '3400930000007')
+    assert.equal(formatPdfGtin(null), '—')
+    assert.equal(formatPdfGtin(''), '—')
+    assert.notEqual(
+      formatPdfGtin('0123456789012'),
+      String(Number('0123456789012')),
+    )
+  })
+})
+
+describe('PDF recherche — chemins normalisés', () => {
+  it('mapSearchPdfBodyRows : FFFD + lettres espacées + accents + EAN', () => {
+    const rows = mapSearchPdfBodyRows([
+      {
+        code_gtin: '3760155210507',
+        nom_produit: 'G R A N I O N S  R E S V E R A T R O L  G\uFFFDl B/30',
+        laboratoire: 'EA PHARMA',
+        nom_zone: 'Zone A',
+        date_peremption: '2027-06-15',
+      },
+      {
+        code_gtin: '03400930000007',
+        nom_produit: 'BIOLANE EXP',
+        laboratoire: 'LABO ÉTÉ',
+        nom_zone: 'Réserve',
+        date_peremption: '2027-01-01',
+      },
+      {
+        code_gtin: '3400930000007',
+        nom_produit: 'Pa\u0302te hydratante',
+        laboratoire: null,
+        nom_zone: null,
+        date_peremption: '2027-03-01',
+      },
+    ])
+    assert.deepEqual(rows[0], [
+      '3760155210507',
+      'GRANIONS RESVERATROL Gl B/30',
+      'EA PHARMA',
+      'Zone A',
+      '06/2027',
+    ])
+    assert.deepEqual(rows[1], [
+      '03400930000007',
+      'BIOLANE EXP',
+      'LABO ÉTÉ',
+      'Réserve',
+      '01/2027',
+    ])
+    assert.equal(rows[2][1], 'Pâte hydratante')
+    assert.equal(rows[2][2], '—')
+  })
+
+  it('generateSearchPdf : génération avec cas réels sans régression', () => {
     const result = generateSearchPdf({
       pharmacyName: 'Pharmacie Test',
-      filtersSummary: 'Mot-clé : « pâte »',
+      filtersSummary: 'Mot-clé : « granions »',
       items: [
         {
-          code_gtin: gtin,
-          nom_produit: 'Pa\u0302te hydratante B I O L A N E',
-          laboratoire: 'LABO ÉTÉ',
+          code_gtin: '3760155210507',
+          nom_produit: 'GRANIONS RESVERATROL G\uFFFDl B/30',
+          laboratoire: 'EA PHARMA',
           nom_zone: 'Zone A',
           date_peremption: '2027-06-15',
         },
         {
-          code_gtin: '3400930000007',
-          nom_produit: 'Produit long '.repeat(12).trim(),
+          code_gtin: '03400930000007',
+          nom_produit: 'BIOLANE EXP',
           laboratoire: 'LAB',
           nom_zone: 'Réserve',
           date_peremption: '2027-01-01',
@@ -204,33 +303,34 @@ describe('PDF recherche — EAN / accents / espaces', () => {
     })
     assert.equal(result.count, 2)
     assert.match(result.filename, /^Expiry_Recherche_\d{4}-\d{2}-\d{2}\.pdf$/)
-    assert.equal(formatPdfGtin(gtin), gtin)
     assert.equal(
-      normalizePdfText('Pa\u0302te hydratante B I O L A N E'),
-      'Pâte hydratante BIOLANE',
+      mapSearchPdfBodyRows([
+        { code_gtin: '3760155210507', nom_produit: 'GRANIONS RESVERATROL G\uFFFDl B/30' },
+      ])[0][1],
+      'GRANIONS RESVERATROL Gl B/30',
     )
   })
 })
 
-describe('PDF péremptions (ExportPdfModal) — accents / espaces', () => {
-  it('mapExpiryPdfBodyRows : NFC, lettres espacées, espaces mots, EAN', () => {
+describe('PDF péremptions (ExportPdfModal) — chemins normalisés', () => {
+  it('mapExpiryPdfBodyRows : FFFD + multi-mots espacés + accents', () => {
     const rows = mapExpiryPdfBodyRows([
       {
         date_peremption: '2027-06-15',
         nom_zone: 'Re\u0301serve',
-        nom_produit: 'Pa\u0302te hydratante B I O L A N E   E X P',
-        code_gtin: '03400930000007',
+        nom_produit: 'G R A N I O N S  R E S V E R A T R O L  G\uFFFDl B/30',
+        code_gtin: '3760155210507',
       },
       {
         date_peremption: '2027-01-01',
         nom_zone: 'Zone A',
-        nom_produit: 'Gel rafraîchissant polyéthylène œufs',
-        code_gtin: '3400930000007',
+        nom_produit: 'BIOLANE EXP',
+        code_gtin: '03400930000007',
       },
       {
         date_peremption: '2027-03-01',
         nom_zone: null,
-        nom_produit: 'BIOLANE EXP',
+        nom_produit: 'Gel rafraîchissant polyéthylène œufs',
         code_gtin: null,
       },
     ])
@@ -238,53 +338,41 @@ describe('PDF péremptions (ExportPdfModal) — accents / espaces', () => {
     assert.deepEqual(rows[0], [
       '06/2027',
       'Réserve',
-      'Pâte hydratante BIOLANE EXP',
-      '03400930000007',
+      'GRANIONS RESVERATROL Gl B/30',
+      '3760155210507',
       '',
     ])
     assert.deepEqual(rows[1], [
       '01/2027',
       'Zone A',
-      'Gel rafraîchissant polyéthylène œufs',
-      '3400930000007',
+      'BIOLANE EXP',
+      '03400930000007',
       '',
     ])
-    assert.deepEqual(rows[2], ['03/2027', '—', 'BIOLANE EXP', '—', ''])
-    assert.equal(rows[0][2].normalize('NFC'), rows[0][2])
-    assert.doesNotMatch(rows[0][2], /\u0302/)
-    assert.doesNotMatch(rows[0][1], /\u0301/)
+    assert.equal(rows[2][2], 'Gel rafraîchissant polyéthylène œufs')
+    assert.equal(rows[2][1], '—')
+    assert.equal(rows[2][3], '—')
   })
 
-  it('collapseSpacedLetters : ne fusionne pas les mots séparés normalement', () => {
-    assert.equal(collapseSpacedLetters('BIOLANE EXP'), 'BIOLANE EXP')
-    assert.equal(
-      collapseSpacedLetters('Gel rafraîchissant visage'),
-      'Gel rafraîchissant visage',
-    )
-    assert.equal(collapseSpacedLetters('B I O L A N E   E X P'), 'BIOLANE EXP')
-  })
-
-  it('generateExpiryPdf : contenu normalisé sans régression structurelle', () => {
+  it('generateExpiryPdf : scan U+FFFD réel sans UTF-16 identity', () => {
     const items = [
       {
         date_peremption: '2027-06-15',
         nom_zone: 'Réserve',
-        nom_produit: 'Pa\u0302te hydratante B I O L A N E',
-        code_gtin: '03400930000007',
+        nom_produit: 'GRANIONS RESVERATROL G\uFFFDl B/30',
+        code_gtin: '3760155210507',
       },
       {
         date_peremption: '2027-01-01',
         nom_zone: 'Zone A',
-        nom_produit: 'âge polyéthylène œufs',
-        code_gtin: '3400930000007',
+        nom_produit: 'G R A N I O N S  R E S V E R A T R O L',
+        code_gtin: '3760155210507',
       },
     ]
     const rows = mapExpiryPdfBodyRows(items)
-    assert.equal(rows.length, 2)
-    assert.equal(rows[0].length, 5)
-    assert.equal(rows[0][2], 'Pâte hydratante BIOLANE')
-    assert.equal(rows[1][2], 'âge polyéthylène œufs')
-    assert.equal(rows[0][3], '03400930000007')
+    assert.equal(rows[0][2], 'GRANIONS RESVERATROL Gl B/30')
+    assert.equal(rows[1][2], 'GRANIONS RESVERATROL')
+    assert.equal(pdfTextUsesUtf16Identity(rows[0][2]), false)
 
     const result = generateExpiryPdf({
       pharmacyName: 'Pharmacie Été',

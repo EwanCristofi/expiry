@@ -124,6 +124,10 @@ export function formatPdfGtin(value) {
 /**
  * Réduit les suites « B I O L A N E » (lettres isolées séparées d’un espace)
  * sans toucher aux espaces normaux entre mots (« BIOLANE EXP »).
+ *
+ * Les mots artificiellement espacés séparés par ≥2 espaces sont traités
+ * indépendamment : `G R A N I O N S  R E S V E R A T R O L` → `GRANIONS RESVERATROL`.
+ *
  * @param {string} value
  * @returns {string}
  */
@@ -144,15 +148,31 @@ export function collapseSpacedLetters(value) {
 }
 
 /**
- * Texte PDF : NFC (évite ÿ via diacritiques combinants + Helvetica/jsPDF)
- * puis collapse des espaces anormaux lettre-à-lettre.
- * Ne remplace pas les ÿ déjà présents en base (corruption source).
+ * Retire les caractères qui forcent jsPDF/Helvetica en encodage UTF-16 « identity »
+ * (NUL entre chaque glyphe → lettres apparemment espacées à l’affichage/copie ;
+ * U+FFFD rendu en `ÿý`).
+ *
+ * À appeler **après** NFC. Ne restaure pas le glyphe perdu (é/è…) : U+FFFD
+ * signifie déjà une perte côté donnée. Ne touche pas aux `ÿ` littéraux source.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function stripPdfEncodingBreakers(value) {
+  return String(value ?? '')
+    .replace(/\uFFFD/g, '')
+    .replace(/\p{M}+/gu, '')
+}
+
+/**
+ * Texte PDF : NFC → retrait des breakers d’encodage → collapse lettre-à-lettre.
+ * Ne remplace pas les ÿ déjà présents en base (corruption source distincte).
  * @param {unknown} value
  * @returns {string}
  */
 export function normalizePdfText(value) {
   if (value == null) return '—'
-  const raw = String(value).normalize('NFC').trim()
+  const raw = stripPdfEncodingBreakers(String(value).normalize('NFC')).trim()
   if (!raw) return '—'
   return collapseSpacedLetters(raw)
 }
@@ -395,6 +415,27 @@ export function generateExpiryPdf({ pharmacyName, items, reportTitle }) {
 }
 
 /**
+ * Lignes du tableau PDF recherche — texte déjà normalisé.
+ * @param {Array<{
+ *   nom_produit: string,
+ *   laboratoire?: string | null,
+ *   nom_zone: string | null,
+ *   date_peremption: string,
+ *   code_gtin?: string,
+ * }>} items
+ * @returns {Array<[string, string, string, string, string]>}
+ */
+export function mapSearchPdfBodyRows(items) {
+  return (items ?? []).map((item) => [
+    formatPdfGtin(item.code_gtin),
+    normalizePdfText(item.nom_produit),
+    normalizePdfText(item.laboratoire),
+    normalizePdfText(item.nom_zone),
+    formatExpiryMonthYear(item.date_peremption),
+  ])
+}
+
+/**
  * PDF de la liste filtrée issue de la recherche globale.
  * @param {{
  *   pharmacyName: string,
@@ -451,18 +492,14 @@ export function generateSearchPdf({
     doc.text(String(filtersSummary).normalize('NFC'), marginX, metaY)
   }
 
-  const tableBody = items.map((item) => [
-    formatPdfGtin(item.code_gtin),
-    normalizePdfText(item.nom_produit),
-    normalizePdfText(item.laboratoire),
-    normalizePdfText(item.nom_zone),
-    formatExpiryMonthYear(item.date_peremption),
-  ])
+  const tableBody = mapSearchPdfBodyRows(items)
 
   autoTable(doc, {
     startY: metaY + 6,
     margin: { left: marginX, right: marginX },
-    head: [['EAN', 'Nom', 'Laboratoire', 'Zone', 'Péremption']],
+    head: [['EAN', 'Nom', 'Laboratoire', 'Zone', 'Péremption'].map((label) =>
+      String(label).normalize('NFC'),
+    )],
     body: tableBody.length
       ? tableBody
       : [['—', 'Aucun résultat pour ces filtres', '—', '—', '—']],
