@@ -37,6 +37,7 @@ import {
   setZoneVerified,
 } from './services/productService.js'
 import { playScanSound } from './utils/scanSound.js'
+import { SCAN_TOAST_POSITION_CLASS } from './utils/scanToastPosition.js'
 
 const ACTIVE_ZONE_KEY = 'expiry.activeZoneId'
 
@@ -704,7 +705,7 @@ function Dashboard() {
 
       {toast ? (
         <div
-          className={`fixed bottom-6 left-1/2 z-[60] max-w-sm -translate-x-1/2 rounded-xl px-4 py-3 text-sm font-medium shadow-lg ${
+          className={`${SCAN_TOAST_POSITION_CLASS} rounded-xl px-4 py-3 text-sm font-medium shadow-lg ${
             toast.type === 'success'
               ? 'bg-teal-800 text-white'
               : toast.type === 'warning'
