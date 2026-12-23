@@ -1,0 +1,684 @@
+diff --git a/node_modules/html5-qrcode/cjs/html5-qrcode.js b/node_modules/html5-qrcode/cjs/html5-qrcode.js
+index 27601fb..4e8688a 100644
+--- a/node_modules/html5-qrcode/cjs/html5-qrcode.js
++++ b/node_modules/html5-qrcode/cjs/html5-qrcode.js
+@@ -20,6 +20,7 @@ var core_1 = require("./core");
+ var strings_1 = require("./strings");
+ var utils_1 = require("./utils");
+ var code_decoder_1 = require("./code-decoder");
++var qr_canvas_invert_1 = require("./qr-canvas-invert");
+ var factories_1 = require("./camera/factories");
+ var retriever_1 = require("./camera/retriever");
+ var state_manager_1 = require("./state-manager");
+@@ -553,6 +554,92 @@ var Html5Qrcode = (function () {
+             return false;
+         });
+     };
++    /**
++     * Decode the current canvas with both native BarcodeDetector and ZXing when
++     * both exist. Camera scan normally alternates those decoders; inverted
++     * attempts must still reach ZXing if BarcodeDetector misses the code.
++     */
++    Html5Qrcode.prototype.scanInvertedContext = function (qrCodeSuccessCallback, qrCodeErrorCallback) {
++        var _this = this;
++        if (this.stateManagerProxy.isPaused()) {
++            return Promise.resolve(false);
++        }
++        return this.qrcode.decodeRobustlyAsync(this.canvasElement)
++            .then(function (result) {
++            qrCodeSuccessCallback(result.text, core_1.Html5QrcodeResultFactory.createFromQrcodeResult(result));
++            _this.possiblyUpdateShaders(true);
++            return true;
++        }).catch(function (error) {
++            _this.possiblyUpdateShaders(false);
++            var errorMessage = strings_1.Html5QrcodeStrings.codeParseError(error);
++            qrCodeErrorCallback(errorMessage, core_1.Html5QrcodeErrorFactory.createFrom(errorMessage));
++            return false;
++        });
++    };
++    /**
++     * After the classic attempts fail, try inverted luminance on the qrbox
++     * bitmap, then the opposite horizontal orientation.
++     *
++     * Pixel states:
++     * 1. Drawn qrbox (normal polarity, orientation produced by drawImage)
++     * 2. Classic decode of that bitmap
++     * 3. Classic decode again after the existing canvas transform flip
++     *    (the transform does not rewrite pixels; it affects the next draw)
++     * 4. Invert RGB of the current bitmap → inverted polarity
++     * 5. Flip those inverted pixels horizontally → inverted + mirror
++     *
++     * Transform is reset to identity while pixels are rewritten, then restored
++     * so the next classic drawImage keeps the library's existing behaviour.
++     */
++    Html5Qrcode.prototype.scanInvertedQrCanvas = function (qrCodeSuccessCallback, qrCodeErrorCallback) {
++        var _this = this;
++        if (this.stateManagerProxy.isPaused() || !this.context || !this.canvasElement) {
++            return Promise.resolve(false);
++        }
++        var context = this.context;
++        var savedTransform = context.getTransform();
++        context.setTransform(1, 0, 0, 1, 0, 0);
++        var restoreTransform = function () {
++            context.setTransform(savedTransform);
++        };
++        try {
++            this._qrScanImageData = qr_canvas_invert_1.readCanvasImageData(context, this._qrScanImageData);
++            qr_canvas_invert_1.invertRgbaInPlace(this._qrScanImageData.data);
++            context.putImageData(this._qrScanImageData, 0, 0);
++        }
++        catch (error) {
++            restoreTransform();
++            this.logger.logError("Error happend while inverting scan canvas", error);
++            return Promise.resolve(false);
++        }
++        return this.scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback)
++            .then(function (invertedSuccess) {
++            if (invertedSuccess) {
++                return true;
++            }
++            try {
++                var width = context.canvas.width;
++                var rowBytes = width * 4;
++                if (!_this._qrScanRowScratch || _this._qrScanRowScratch.length < rowBytes) {
++                    _this._qrScanRowScratch = new Uint8ClampedArray(rowBytes);
++                }
++                qr_canvas_invert_1.flipRgbaHorizontalInPlace(_this._qrScanImageData.data, width, context.canvas.height, _this._qrScanRowScratch);
++                context.putImageData(_this._qrScanImageData, 0, 0);
++            }
++            catch (error) {
++                _this.logger.logError("Error happend while mirroring inverted scan canvas", error);
++                return false;
++            }
++            return _this.scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback);
++        }).then(function (success) {
++            restoreTransform();
++            return success;
++        }, function (error) {
++            restoreTransform();
++            _this.logger.logError("Error happend while scanning inverted context", error);
++            return false;
++        });
++    };
+     Html5Qrcode.prototype.foreverScan = function (internalConfig, qrCodeSuccessCallback, qrCodeErrorCallback) {
+         var _this = this;
+         if (!this.shouldScan) {
+@@ -577,18 +664,39 @@ var Html5Qrcode = (function () {
+                 _this.foreverScan(internalConfig, qrCodeSuccessCallback, qrCodeErrorCallback);
+             }, _this.getTimeoutFps(internalConfig.fps));
+         };
++        var scanInvertedIfNeeded = function () {
++            _this.scanInvertedQrCanvas(qrCodeSuccessCallback, qrCodeErrorCallback)
++                .then(function () {
++                triggerNextScan();
++            }, function (error) {
++                _this.logger.logError("Error happend while scanning inverted context", error);
++                triggerNextScan();
++            });
++        };
+         this.scanContext(qrCodeSuccessCallback, qrCodeErrorCallback)
+             .then(function (isSuccessfull) {
+-            if (!isSuccessfull && internalConfig.disableFlip !== true) {
++            if (isSuccessfull) {
++                triggerNextScan();
++                return;
++            }
++            if (internalConfig.disableFlip !== true) {
+                 _this.context.translate(_this.context.canvas.width, 0);
+                 _this.context.scale(-1, 1);
+                 _this.scanContext(qrCodeSuccessCallback, qrCodeErrorCallback)
+-                    .finally(function () {
++                    .then(function (flippedSuccess) {
++                    if (flippedSuccess) {
++                        triggerNextScan();
++                        return;
++                    }
++                    scanInvertedIfNeeded();
++                })
++                    .catch(function (error) {
++                    _this.logger.logError("Error happend while scanning context", error);
+                     triggerNextScan();
+                 });
+             }
+             else {
+-                triggerNextScan();
++                scanInvertedIfNeeded();
+             }
+         }).catch(function (error) {
+             _this.logger.logError("Error happend while scanning context", error);
+diff --git a/node_modules/html5-qrcode/cjs/qr-canvas-invert.js b/node_modules/html5-qrcode/cjs/qr-canvas-invert.js
+new file mode 100644
+index 0000000..5c776fe
+--- /dev/null
++++ b/node_modules/html5-qrcode/cjs/qr-canvas-invert.js
+@@ -0,0 +1,78 @@
++"use strict";
++/**
++ * Pixel helpers for inverted QR / barcode decoding.
++ *
++ * Canvas 2D transforms do not change getImageData() / BarcodeDetector bitmap
++ * reads. Geometric mirror and luminance inversion are therefore applied on
++ * ImageData pixels, never via CSS filters.
++ *
++ * Buffer reuse: callers pass a persistent ImageData (and optional row scratch)
++ * so inverted attempts do not allocate a new pixel array on every frame.
++ */
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.invertRgbaInPlace = invertRgbaInPlace;
++exports.flipRgbaHorizontalInPlace = flipRgbaHorizontalInPlace;
++exports.readCanvasImageData = readCanvasImageData;
++
++/**
++ * Invert RGB channels in place. Alpha is preserved.
++ * A second call restores the original colours.
++ *
++ * @param {Uint8ClampedArray} data
++ * @returns {Uint8ClampedArray}
++ */
++function invertRgbaInPlace(data) {
++    for (var i = 0; i < data.length; i += 4) {
++        data[i] = 255 - data[i];
++        data[i + 1] = 255 - data[i + 1];
++        data[i + 2] = 255 - data[i + 2];
++    }
++    return data;
++}
++
++/**
++ * Mirror pixels horizontally in place.
++ *
++ * @param {Uint8ClampedArray} data
++ * @param {number} width
++ * @param {number} height
++ * @param {Uint8ClampedArray} [rowScratch]
++ * @returns {Uint8ClampedArray}
++ */
++function flipRgbaHorizontalInPlace(data, width, height, rowScratch) {
++    var rowBytes = width * 4;
++    var scratch = rowScratch && rowScratch.length >= rowBytes
++        ? rowScratch
++        : new Uint8ClampedArray(rowBytes);
++    for (var y = 0; y < height; y++) {
++        var rowStart = y * rowBytes;
++        scratch.set(data.subarray(rowStart, rowStart + rowBytes));
++        for (var x = 0; x < width; x++) {
++            var src = (width - 1 - x) * 4;
++            var dst = rowStart + x * 4;
++            data[dst] = scratch[src];
++            data[dst + 1] = scratch[src + 1];
++            data[dst + 2] = scratch[src + 2];
++            data[dst + 3] = scratch[src + 3];
++        }
++    }
++    return data;
++}
++
++/**
++ * Copy canvas pixels into a reusable ImageData buffer.
++ *
++ * @param {CanvasRenderingContext2D} context
++ * @param {ImageData | null} cached
++ * @returns {ImageData}
++ */
++function readCanvasImageData(context, cached) {
++    var width = context.canvas.width;
++    var height = context.canvas.height;
++    var fresh = context.getImageData(0, 0, width, height);
++    if (cached && cached.width === width && cached.height === height) {
++        cached.data.set(fresh.data);
++        return cached;
++    }
++    return fresh;
++}
+diff --git a/node_modules/html5-qrcode/es2015/html5-qrcode.js b/node_modules/html5-qrcode/es2015/html5-qrcode.js
+index 1c4ff8d..b762fc7 100644
+--- a/node_modules/html5-qrcode/es2015/html5-qrcode.js
++++ b/node_modules/html5-qrcode/es2015/html5-qrcode.js
+@@ -2,6 +2,7 @@ import { BaseLoggger, Html5QrcodeResultFactory, Html5QrcodeErrorFactory, Html5Qr
+ import { Html5QrcodeStrings } from "./strings";
+ import { VideoConstraintsUtil } from "./utils";
+ import { Html5QrcodeShim } from "./code-decoder";
++import { invertRgbaInPlace, flipRgbaHorizontalInPlace, readCanvasImageData } from "./qr-canvas-invert";
+ import { CameraFactory } from "./camera/factories";
+ import { CameraRetriever } from "./camera/retriever";
+ import { StateManagerFactory, Html5QrcodeScannerState } from "./state-manager";
+@@ -523,6 +524,90 @@ export class Html5Qrcode {
+             return false;
+         });
+     }
++    /**
++     * Decode the current canvas with both native BarcodeDetector and ZXing when
++     * both exist. Camera scan normally alternates those decoders; inverted
++     * attempts must still reach ZXing if BarcodeDetector misses the code.
++     */
++    scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback) {
++        if (this.stateManagerProxy.isPaused()) {
++            return Promise.resolve(false);
++        }
++        return this.qrcode.decodeRobustlyAsync(this.canvasElement)
++            .then((result) => {
++            qrCodeSuccessCallback(result.text, Html5QrcodeResultFactory.createFromQrcodeResult(result));
++            this.possiblyUpdateShaders(true);
++            return true;
++        }).catch((error) => {
++            this.possiblyUpdateShaders(false);
++            let errorMessage = Html5QrcodeStrings.codeParseError(error);
++            qrCodeErrorCallback(errorMessage, Html5QrcodeErrorFactory.createFrom(errorMessage));
++            return false;
++        });
++    }
++    /**
++     * After the classic attempts fail, try inverted luminance on the qrbox
++     * bitmap, then the opposite horizontal orientation.
++     *
++     * Pixel states:
++     * 1. Drawn qrbox (normal polarity, orientation produced by drawImage)
++     * 2. Classic decode of that bitmap
++     * 3. Classic decode again after the existing canvas transform flip
++     *    (the transform does not rewrite pixels; it affects the next draw)
++     * 4. Invert RGB of the current bitmap → inverted polarity
++     * 5. Flip those inverted pixels horizontally → inverted + mirror
++     *
++     * Transform is reset to identity while pixels are rewritten, then restored
++     * so the next classic drawImage keeps the library's existing behaviour.
++     */
++    scanInvertedQrCanvas(qrCodeSuccessCallback, qrCodeErrorCallback) {
++        if (this.stateManagerProxy.isPaused() || !this.context || !this.canvasElement) {
++            return Promise.resolve(false);
++        }
++        const context = this.context;
++        const savedTransform = context.getTransform();
++        context.setTransform(1, 0, 0, 1, 0, 0);
++        const restoreTransform = () => {
++            context.setTransform(savedTransform);
++        };
++        try {
++            this._qrScanImageData = readCanvasImageData(context, this._qrScanImageData);
++            invertRgbaInPlace(this._qrScanImageData.data);
++            context.putImageData(this._qrScanImageData, 0, 0);
++        }
++        catch (error) {
++            restoreTransform();
++            this.logger.logError("Error happend while inverting scan canvas", error);
++            return Promise.resolve(false);
++        }
++        return this.scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback)
++            .then((invertedSuccess) => {
++            if (invertedSuccess) {
++                return true;
++            }
++            try {
++                const width = context.canvas.width;
++                const rowBytes = width * 4;
++                if (!this._qrScanRowScratch || this._qrScanRowScratch.length < rowBytes) {
++                    this._qrScanRowScratch = new Uint8ClampedArray(rowBytes);
++                }
++                flipRgbaHorizontalInPlace(this._qrScanImageData.data, width, context.canvas.height, this._qrScanRowScratch);
++                context.putImageData(this._qrScanImageData, 0, 0);
++            }
++            catch (error) {
++                this.logger.logError("Error happend while mirroring inverted scan canvas", error);
++                return false;
++            }
++            return this.scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback);
++        }).then((success) => {
++            restoreTransform();
++            return success;
++        }, (error) => {
++            restoreTransform();
++            this.logger.logError("Error happend while scanning inverted context", error);
++            return false;
++        });
++    }
+     foreverScan(internalConfig, qrCodeSuccessCallback, qrCodeErrorCallback) {
+         if (!this.shouldScan) {
+             return;
+@@ -546,18 +631,39 @@ export class Html5Qrcode {
+                 this.foreverScan(internalConfig, qrCodeSuccessCallback, qrCodeErrorCallback);
+             }, this.getTimeoutFps(internalConfig.fps));
+         };
++        const scanInvertedIfNeeded = () => {
++            this.scanInvertedQrCanvas(qrCodeSuccessCallback, qrCodeErrorCallback)
++                .then(() => {
++                triggerNextScan();
++            }, (error) => {
++                this.logger.logError("Error happend while scanning inverted context", error);
++                triggerNextScan();
++            });
++        };
+         this.scanContext(qrCodeSuccessCallback, qrCodeErrorCallback)
+             .then((isSuccessfull) => {
+-            if (!isSuccessfull && internalConfig.disableFlip !== true) {
++            if (isSuccessfull) {
++                triggerNextScan();
++                return;
++            }
++            if (internalConfig.disableFlip !== true) {
+                 this.context.translate(this.context.canvas.width, 0);
+                 this.context.scale(-1, 1);
+                 this.scanContext(qrCodeSuccessCallback, qrCodeErrorCallback)
+-                    .finally(() => {
++                    .then((flippedSuccess) => {
++                    if (flippedSuccess) {
++                        triggerNextScan();
++                        return;
++                    }
++                    scanInvertedIfNeeded();
++                })
++                    .catch((error) => {
++                    this.logger.logError("Error happend while scanning context", error);
+                     triggerNextScan();
+                 });
+             }
+             else {
+-                triggerNextScan();
++                scanInvertedIfNeeded();
+             }
+         }).catch((error) => {
+             this.logger.logError("Error happend while scanning context", error);
+diff --git a/node_modules/html5-qrcode/es2015/qr-canvas-invert.js b/node_modules/html5-qrcode/es2015/qr-canvas-invert.js
+new file mode 100644
+index 0000000..5f8a698
+--- /dev/null
++++ b/node_modules/html5-qrcode/es2015/qr-canvas-invert.js
+@@ -0,0 +1,73 @@
++/**
++ * Pixel helpers for inverted QR / barcode decoding.
++ *
++ * Canvas 2D transforms do not change getImageData() / BarcodeDetector bitmap
++ * reads. Geometric mirror and luminance inversion are therefore applied on
++ * ImageData pixels, never via CSS filters.
++ *
++ * Buffer reuse: callers pass a persistent ImageData (and optional row scratch)
++ * so inverted attempts do not allocate a new pixel array on every frame.
++ */
++
++/**
++ * Invert RGB channels in place. Alpha is preserved.
++ * A second call restores the original colours.
++ *
++ * @param {Uint8ClampedArray} data
++ * @returns {Uint8ClampedArray}
++ */
++export function invertRgbaInPlace(data) {
++    for (let i = 0; i < data.length; i += 4) {
++        data[i] = 255 - data[i];
++        data[i + 1] = 255 - data[i + 1];
++        data[i + 2] = 255 - data[i + 2];
++    }
++    return data;
++}
++
++/**
++ * Mirror pixels horizontally in place.
++ *
++ * @param {Uint8ClampedArray} data
++ * @param {number} width
++ * @param {number} height
++ * @param {Uint8ClampedArray} [rowScratch]
++ * @returns {Uint8ClampedArray}
++ */
++export function flipRgbaHorizontalInPlace(data, width, height, rowScratch) {
++    const rowBytes = width * 4;
++    const scratch = rowScratch && rowScratch.length >= rowBytes
++        ? rowScratch
++        : new Uint8ClampedArray(rowBytes);
++    for (let y = 0; y < height; y++) {
++        const rowStart = y * rowBytes;
++        scratch.set(data.subarray(rowStart, rowStart + rowBytes));
++        for (let x = 0; x < width; x++) {
++            const src = (width - 1 - x) * 4;
++            const dst = rowStart + x * 4;
++            data[dst] = scratch[src];
++            data[dst + 1] = scratch[src + 1];
++            data[dst + 2] = scratch[src + 2];
++            data[dst + 3] = scratch[src + 3];
++        }
++    }
++    return data;
++}
++
++/**
++ * Copy canvas pixels into a reusable ImageData buffer.
++ *
++ * @param {CanvasRenderingContext2D} context
++ * @param {ImageData | null} cached
++ * @returns {ImageData}
++ */
++export function readCanvasImageData(context, cached) {
++    const width = context.canvas.width;
++    const height = context.canvas.height;
++    const fresh = context.getImageData(0, 0, width, height);
++    if (cached && cached.width === width && cached.height === height) {
++        cached.data.set(fresh.data);
++        return cached;
++    }
++    return fresh;
++}
+diff --git a/node_modules/html5-qrcode/esm/html5-qrcode.js b/node_modules/html5-qrcode/esm/html5-qrcode.js
+index b8bc869..6f33758 100644
+--- a/node_modules/html5-qrcode/esm/html5-qrcode.js
++++ b/node_modules/html5-qrcode/esm/html5-qrcode.js
+@@ -17,6 +17,7 @@ import { BaseLoggger, Html5QrcodeResultFactory, Html5QrcodeErrorFactory, Html5Qr
+ import { Html5QrcodeStrings } from "./strings";
+ import { VideoConstraintsUtil } from "./utils";
+ import { Html5QrcodeShim } from "./code-decoder";
++import { invertRgbaInPlace, flipRgbaHorizontalInPlace, readCanvasImageData } from "./qr-canvas-invert";
+ import { CameraFactory } from "./camera/factories";
+ import { CameraRetriever } from "./camera/retriever";
+ import { StateManagerFactory, Html5QrcodeScannerState } from "./state-manager";
+@@ -550,6 +551,92 @@ var Html5Qrcode = (function () {
+             return false;
+         });
+     };
++    /**
++     * Decode the current canvas with both native BarcodeDetector and ZXing when
++     * both exist. Camera scan normally alternates those decoders; inverted
++     * attempts must still reach ZXing if BarcodeDetector misses the code.
++     */
++    Html5Qrcode.prototype.scanInvertedContext = function (qrCodeSuccessCallback, qrCodeErrorCallback) {
++        var _this = this;
++        if (this.stateManagerProxy.isPaused()) {
++            return Promise.resolve(false);
++        }
++        return this.qrcode.decodeRobustlyAsync(this.canvasElement)
++            .then(function (result) {
++            qrCodeSuccessCallback(result.text, Html5QrcodeResultFactory.createFromQrcodeResult(result));
++            _this.possiblyUpdateShaders(true);
++            return true;
++        }).catch(function (error) {
++            _this.possiblyUpdateShaders(false);
++            var errorMessage = Html5QrcodeStrings.codeParseError(error);
++            qrCodeErrorCallback(errorMessage, Html5QrcodeErrorFactory.createFrom(errorMessage));
++            return false;
++        });
++    };
++    /**
++     * After the classic attempts fail, try inverted luminance on the qrbox
++     * bitmap, then the opposite horizontal orientation.
++     *
++     * Pixel states:
++     * 1. Drawn qrbox (normal polarity, orientation produced by drawImage)
++     * 2. Classic decode of that bitmap
++     * 3. Classic decode again after the existing canvas transform flip
++     *    (the transform does not rewrite pixels; it affects the next draw)
++     * 4. Invert RGB of the current bitmap → inverted polarity
++     * 5. Flip those inverted pixels horizontally → inverted + mirror
++     *
++     * Transform is reset to identity while pixels are rewritten, then restored
++     * so the next classic drawImage keeps the library's existing behaviour.
++     */
++    Html5Qrcode.prototype.scanInvertedQrCanvas = function (qrCodeSuccessCallback, qrCodeErrorCallback) {
++        var _this = this;
++        if (this.stateManagerProxy.isPaused() || !this.context || !this.canvasElement) {
++            return Promise.resolve(false);
++        }
++        var context = this.context;
++        var savedTransform = context.getTransform();
++        context.setTransform(1, 0, 0, 1, 0, 0);
++        var restoreTransform = function () {
++            context.setTransform(savedTransform);
++        };
++        try {
++            this._qrScanImageData = readCanvasImageData(context, this._qrScanImageData);
++            invertRgbaInPlace(this._qrScanImageData.data);
++            context.putImageData(this._qrScanImageData, 0, 0);
++        }
++        catch (error) {
++            restoreTransform();
++            this.logger.logError("Error happend while inverting scan canvas", error);
++            return Promise.resolve(false);
++        }
++        return this.scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback)
++            .then(function (invertedSuccess) {
++            if (invertedSuccess) {
++                return true;
++            }
++            try {
++                var width = context.canvas.width;
++                var rowBytes = width * 4;
++                if (!_this._qrScanRowScratch || _this._qrScanRowScratch.length < rowBytes) {
++                    _this._qrScanRowScratch = new Uint8ClampedArray(rowBytes);
++                }
++                flipRgbaHorizontalInPlace(_this._qrScanImageData.data, width, context.canvas.height, _this._qrScanRowScratch);
++                context.putImageData(_this._qrScanImageData, 0, 0);
++            }
++            catch (error) {
++                _this.logger.logError("Error happend while mirroring inverted scan canvas", error);
++                return false;
++            }
++            return _this.scanInvertedContext(qrCodeSuccessCallback, qrCodeErrorCallback);
++        }).then(function (success) {
++            restoreTransform();
++            return success;
++        }, function (error) {
++            restoreTransform();
++            _this.logger.logError("Error happend while scanning inverted context", error);
++            return false;
++        });
++    };
+     Html5Qrcode.prototype.foreverScan = function (internalConfig, qrCodeSuccessCallback, qrCodeErrorCallback) {
+         var _this = this;
+         if (!this.shouldScan) {
+@@ -574,18 +661,39 @@ var Html5Qrcode = (function () {
+                 _this.foreverScan(internalConfig, qrCodeSuccessCallback, qrCodeErrorCallback);
+             }, _this.getTimeoutFps(internalConfig.fps));
+         };
++        var scanInvertedIfNeeded = function () {
++            _this.scanInvertedQrCanvas(qrCodeSuccessCallback, qrCodeErrorCallback)
++                .then(function () {
++                triggerNextScan();
++            }, function (error) {
++                _this.logger.logError("Error happend while scanning inverted context", error);
++                triggerNextScan();
++            });
++        };
+         this.scanContext(qrCodeSuccessCallback, qrCodeErrorCallback)
+             .then(function (isSuccessfull) {
+-            if (!isSuccessfull && internalConfig.disableFlip !== true) {
++            if (isSuccessfull) {
++                triggerNextScan();
++                return;
++            }
++            if (internalConfig.disableFlip !== true) {
+                 _this.context.translate(_this.context.canvas.width, 0);
+                 _this.context.scale(-1, 1);
+                 _this.scanContext(qrCodeSuccessCallback, qrCodeErrorCallback)
+-                    .finally(function () {
++                    .then(function (flippedSuccess) {
++                    if (flippedSuccess) {
++                        triggerNextScan();
++                        return;
++                    }
++                    scanInvertedIfNeeded();
++                })
++                    .catch(function (error) {
++                    _this.logger.logError("Error happend while scanning context", error);
+                     triggerNextScan();
+                 });
+             }
+             else {
+-                triggerNextScan();
++                scanInvertedIfNeeded();
+             }
+         }).catch(function (error) {
+             _this.logger.logError("Error happend while scanning context", error);
+diff --git a/node_modules/html5-qrcode/esm/qr-canvas-invert.js b/node_modules/html5-qrcode/esm/qr-canvas-invert.js
+new file mode 100644
+index 0000000..0cfa2ae
+--- /dev/null
++++ b/node_modules/html5-qrcode/esm/qr-canvas-invert.js
+@@ -0,0 +1,73 @@
++/**
++ * Pixel helpers for inverted QR / barcode decoding.
++ *
++ * Canvas 2D transforms do not change getImageData() / BarcodeDetector bitmap
++ * reads. Geometric mirror and luminance inversion are therefore applied on
++ * ImageData pixels, never via CSS filters.
++ *
++ * Buffer reuse: callers pass a persistent ImageData (and optional row scratch)
++ * so inverted attempts do not allocate a new pixel array on every frame.
++ */
++
++/**
++ * Invert RGB channels in place. Alpha is preserved.
++ * A second call restores the original colours.
++ *
++ * @param {Uint8ClampedArray} data
++ * @returns {Uint8ClampedArray}
++ */
++export function invertRgbaInPlace(data) {
++    for (var i = 0; i < data.length; i += 4) {
++        data[i] = 255 - data[i];
++        data[i + 1] = 255 - data[i + 1];
++        data[i + 2] = 255 - data[i + 2];
++    }
++    return data;
++}
++
++/**
++ * Mirror pixels horizontally in place.
++ *
++ * @param {Uint8ClampedArray} data
++ * @param {number} width
++ * @param {number} height
++ * @param {Uint8ClampedArray} [rowScratch]
++ * @returns {Uint8ClampedArray}
++ */
++export function flipRgbaHorizontalInPlace(data, width, height, rowScratch) {
++    var rowBytes = width * 4;
++    var scratch = rowScratch && rowScratch.length >= rowBytes
++        ? rowScratch
++        : new Uint8ClampedArray(rowBytes);
++    for (var y = 0; y < height; y++) {
++        var rowStart = y * rowBytes;
++        scratch.set(data.subarray(rowStart, rowStart + rowBytes));
++        for (var x = 0; x < width; x++) {
++            var src = (width - 1 - x) * 4;
++            var dst = rowStart + x * 4;
++            data[dst] = scratch[src];
++            data[dst + 1] = scratch[src + 1];
++            data[dst + 2] = scratch[src + 2];
++            data[dst + 3] = scratch[src + 3];
++        }
++    }
++    return data;
++}
++
++/**
++ * Copy canvas pixels into a reusable ImageData buffer.
++ *
++ * @param {CanvasRenderingContext2D} context
++ * @param {ImageData | null} cached
++ * @returns {ImageData}
++ */
++export function readCanvasImageData(context, cached) {
++    var width = context.canvas.width;
++    var height = context.canvas.height;
++    var fresh = context.getImageData(0, 0, width, height);
++    if (cached && cached.width === width && cached.height === height) {
++        cached.data.set(fresh.data);
++        return cached;
++    }
++    return fresh;
++}
